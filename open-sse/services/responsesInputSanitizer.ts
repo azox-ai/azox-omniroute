@@ -11,6 +11,11 @@ type SanitizeResponsesInputOptions = {
   // opencode-go) does not and rejects the request with `input[N] did not match any
   // supported type` (#13698). Set true only for the native Codex/ChatGPT passthrough path.
   preserveAgentMessages?: boolean;
+  // A Responses hop that fans out through more than one gateway can glue an upstream
+  // namespace onto a reasoning item's id (`rs_<hex>:rs_<uuid>`). Dropping those items is the
+  // only safe repair (see isNamespacedReasoningItem). Default true: `:` is never legal in a
+  // Responses item id, so no call site has anything to gain from forwarding one.
+  dropNamespacedReasoning?: boolean;
 };
 const INTERNAL_ASSISTANT_PHASES = new Set(["commentary"]);
 const SERVER_ITEM_ID_PREFIX_BY_TYPE: Record<string, string> = {
@@ -229,17 +234,36 @@ function sanitizeInputItem(item: unknown, options: SanitizeResponsesInputOptions
   return next;
 }
 
+// A gateway in front of a multi-hop Responses chain can namespace a reasoning id with the
+// upstream's own copy, e.g. `rs_6afd7c8d4956eec622f34216:rs_01a1ee2e904c71e58a47874201f615d1`.
+// `:` is not legal in a Responses item id, and the strict upstream rejects the entire request
+// (`Invalid 'input[N].id': Expected an ID that contains letters, numbers, underscores, or
+// dashes`). Rewriting the character is not a fix either: a reasoning id is bound to the item's
+// `encrypted_content`, so a transliterated id fails verification instead ("The encrypted
+// content for item … could not be verified"). The upstream can neither decrypt the blob nor
+// look the id up, so the item is dropped -- the same repair as the Grok Build case below.
+const NAMESPACED_REASONING_ID_RE = /^rs_[A-Za-z0-9_-]*:/;
+
+function isNamespacedReasoningItem(record: JsonRecord): boolean {
+  if (record.type !== "reasoning") return false;
+  return typeof record.id === "string" && NAMESPACED_REASONING_ID_RE.test(record.id);
+}
+
 export function sanitizeResponsesInputItems(
   items: readonly unknown[],
   clone = true,
   options: SanitizeResponsesInputOptions = {}
 ): unknown[] {
   const dropInternalAssistantMessages = options.dropInternalAssistantMessages ?? true;
+  const dropNamespacedReasoning = options.dropNamespacedReasoning ?? true;
   const sanitized: unknown[] = [];
 
   for (const item of items) {
     const record = toRecord(item);
     if (dropInternalAssistantMessages && record && isInternalAssistantMessage(record)) {
+      continue;
+    }
+    if (dropNamespacedReasoning && record && isNamespacedReasoningItem(record)) {
       continue;
     }
 
