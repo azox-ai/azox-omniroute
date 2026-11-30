@@ -166,6 +166,24 @@ function applySessionAffinityLegacyFallback(settings: Record<string, unknown>): 
   }
 }
 
+/**
+ * azox deployment overlay: session affinity is off unless an operator explicitly
+ * re-enables it with `OMNIROUTE_ALLOW_SESSION_AFFINITY=1` (used by the upstream
+ * affinity test suites). Forcing the switches after the legacy fallback means a
+ * persisted row or a dashboard edit cannot turn pinning back on:
+ *   - sessionAffinityTtlMs = 0 short-circuits both selectSessionAffinityConnection()
+ *     and planSessionAffinityConnection() to null (no read, no write, no touch);
+ *   - promptCacheAffinityEnabled = false disables prompt-cache rendezvous hashing;
+ *   - disableSessionStickiness = true disables combo stickiness.
+ */
+function applySessionAffinitySettings(settings: Record<string, unknown>): void {
+  applySessionAffinityLegacyFallback(settings);
+  if (process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY === "1") return;
+  settings.sessionAffinityTtlMs = 0;
+  settings.promptCacheAffinityEnabled = false;
+  settings.disableSessionStickiness = true;
+}
+
 export async function getSettings() {
   const db = getDbInstance();
   const rows = db.prepare("SELECT key, value FROM key_value WHERE namespace = 'settings'").all();
@@ -366,7 +384,7 @@ export async function getSettings() {
       settings[encryptedKey] = decrypt(settings[encryptedKey] as string) ?? "";
     }
   }
-  applySessionAffinityLegacyFallback(settings);
+  applySessionAffinitySettings(settings);
 
   // Auto-complete onboarding for pre-configured deployments (Docker/VM)
   // If INITIAL_PASSWORD is set via env, this is a headless deploy — skip the wizard
