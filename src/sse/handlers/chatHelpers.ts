@@ -1285,13 +1285,14 @@ export function withConversationId(response: Response, conversationId: string | 
 
 export { withSelectedConnectionHeader } from "./chat/selectedConnectionHeader.ts";
 /**
- * Trace headers for session affinity. They expose only a short connection id
+ * Diagnostic headers for session affinity. They expose only a short connection id
  * and a short SHA-256 of the internal session key, never the raw session key.
+ * The azox overlay removed the per-request AFFINITY_TRACE log line (upstream never
+ * shipped it); these headers are silent and safe to keep.
  */
 export function withAffinityTraceHeaders(
   response: Response,
-  sessionKey: string | null | undefined,
-  requestId?: string | null
+  sessionKey: string | null | undefined
 ): Response {
   if (!response) return response;
   const selected = response.headers.get("X-OmniRoute-Selected-Connection-Id");
@@ -1302,10 +1303,6 @@ export function withAffinityTraceHeaders(
     : null;
   if (connectionShort) values.push(["x-omniroute-connection-id", connectionShort]);
   if (sessionKeyHash) values.push(["x-omniroute-session-key-hash", sessionKeyHash]);
-  log.info(
-    "AFFINITY_TRACE",
-    `request_id=${requestId || "-"} session_key_hash=${sessionKeyHash || "-"} connection=${connectionShort || "-"} status=${response.status}`
-  );
   if (values.length === 0) return response;
   try {
     for (const [name, value] of values) {

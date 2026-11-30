@@ -1450,11 +1450,7 @@ async function handleChatImplementation(
     return withModalityBridgeHeader(
       withConversationId(
         withCorrelationId(
-          withAffinityTraceHeaders(
-            withSessionHeader(response, sessionId),
-            sessionAffinityKey,
-            reqId
-          ),
+          withAffinityTraceHeaders(withSessionHeader(response, sessionId), sessionAffinityKey),
           reqId
         ),
         conversationId
@@ -1537,7 +1533,7 @@ async function handleChatImplementation(
   return withModalityBridgeHeader(
     withConversationId(
       withCorrelationId(
-        withAffinityTraceHeaders(withSessionHeader(response, sessionId), sessionAffinityKey, reqId),
+        withAffinityTraceHeaders(withSessionHeader(response, sessionId), sessionAffinityKey),
         reqId
       ),
       conversationId

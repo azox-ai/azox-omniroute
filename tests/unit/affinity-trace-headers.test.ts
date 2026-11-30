@@ -10,7 +10,7 @@ test("affinity trace headers expose a short connection id and a hashed session k
     headers: { "X-OmniRoute-Selected-Connection-Id": "0a9cc8ee-3673-4744-821f-46aef9a860e2" },
   });
   const sessionKey = "header:sensitive-session";
-  const result = withAffinityTraceHeaders(response, sessionKey, "req-1");
+  const result = withAffinityTraceHeaders(response, sessionKey);
 
   assert.equal(result.headers.get("x-omniroute-connection-id"), "0a9cc8ee");
   assert.equal(
@@ -21,7 +21,7 @@ test("affinity trace headers expose a short connection id and a hashed session k
 });
 
 test("affinity trace headers are omitted when no connection or session key exists", () => {
-  const result = withAffinityTraceHeaders(new Response("{}"), null, null);
+  const result = withAffinityTraceHeaders(new Response("{}"), null);
   assert.equal(result.headers.get("x-omniroute-connection-id"), null);
   assert.equal(result.headers.get("x-omniroute-session-key-hash"), null);
 });
