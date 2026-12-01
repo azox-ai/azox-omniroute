@@ -693,7 +693,7 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
     // Codex recovery already ran through the owner-checked pipeline. Never bypass it here.
     !(pipelineRecovered && provider === "codex") &&
     !(await shouldIsolateProbeFailures()) &&
-    !(await shouldSkipCredentialRefresh(provider, providerResponse))
+    !(await shouldSkipCredentialRefresh(provider, providerResponse, credentials))
   ) {
     if (isPassiveCodex(provider)) recordRejectedToken(credentials);
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
