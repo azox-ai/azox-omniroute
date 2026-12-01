@@ -152,3 +152,11 @@ header removal, the namespaced reasoning-id drop in
 `responsesInputSanitizer.ts`, the azox Docker low-memory profile and
 `scripts/build/docker-image.sh`, traffic-inspector port validation, and
 cosmetic/test-only adjustments not owned by contracts 1–5.
+
+6. Display build version (principal request 2026-12-01): the dashboard sidebar
+   shows `APP_CONFIG.displayVersion`, inlined from the `OMNIROUTE_DISPLAY_VERSION`
+   Docker build arg (`--build-arg OMNIROUTE_DISPLAY_VERSION=3.8.54-azox.N`, the
+   git tag without `v`). `package.json` and `APP_CONFIG.version` stay upstream, so
+   update checks, outbound client headers and MCP/A2A metadata are unchanged.
+   Files: `Dockerfile`, `next.config.mjs`, `src/shared/constants/appConfig.ts`,
+   `src/shared/components/Sidebar.tsx`, `tests/unit/azox-display-version.test.ts`.
