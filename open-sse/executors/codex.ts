@@ -5,6 +5,7 @@ import { copyCodexRequestForMutation } from "./codex/requestCopy.ts";
 import { isResponsesTerminalLine, RESPONSES_TERMINAL_EVENT_TYPES } from "./opencodeMuseSpark.ts";
 import { newestChromeProfile } from "../utils/browserProfiles.ts";
 import { getApiKeyCodexServiceTier } from "../../src/lib/providers/codexApiKeyServiceMode";
+import { isPortalManagedConnection } from "../../src/lib/providers/portalManagedConnection";
 import { buildErrorBody } from "../utils/error.ts";
 import {
   getCodexModelScope,
@@ -43,7 +44,7 @@ import {
   getCodexClientSessionId,
   withCodexFingerprintCredentials,
 } from "../config/codexIdentity.ts";
-import { getAccessToken } from "../services/tokenRefresh.ts";
+import { getAccessToken, NO_REFRESH_NEEDED } from "../services/tokenRefresh.ts";
 import {
   applyCodexAccountHeaders,
   CODEX_PAT_REPLACEMENT_MESSAGE,
@@ -1380,6 +1381,7 @@ export class CodexExecutor extends BaseExecutor {
       log?.warn?.("TOKEN_REFRESH", CODEX_PAT_REPLACEMENT_MESSAGE);
       return null;
     }
+    if (isPortalManagedConnection(credentials)) return NO_REFRESH_NEEDED;
     if (!credentials?.refreshToken) {
       log?.warn?.("TOKEN_REFRESH", "Codex: no refresh token available, re-authentication required");
       return null;
