@@ -74,6 +74,7 @@ import {
   isCodexCompactionWebReplay,
 } from "./codex/compactionReplay.ts";
 import { CODEX_ULTRA_ALIAS_MODELS, splitCodexReasoningSuffix } from "./codex/reasoningSuffix.ts";
+import { getRegistryEntry } from "../config/providerRegistry.ts";
 import {
   applyCodexReasoningSelection,
   normalizeCodexSummaryStreamOptions,
@@ -170,10 +171,48 @@ function isEnabledResponsesLiteFlag(value: unknown): boolean {
   return value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
 }
 
+function isCodexResponsesLiteModel(model: unknown): boolean {
+  const baseModel = splitCodexReasoningSuffix(model).baseModel;
+  if (!baseModel) return false;
+  const entry = getRegistryEntry("codex");
+  return (
+    entry?.models.some(
+      (candidate) => candidate.id === baseModel && candidate.responsesLite === true
+    ) === true
+  );
+}
+
+function codexRequestHasHostedWebSearch(bodyInput: unknown): boolean {
+  if (!bodyInput || typeof bodyInput !== "object" || Array.isArray(bodyInput)) return false;
+  const tools = (bodyInput as Record<string, unknown>).tools;
+  return (
+    Array.isArray(tools) &&
+    tools.some(
+      (tool) =>
+        !!tool &&
+        typeof tool === "object" &&
+        !Array.isArray(tool) &&
+        (tool as Record<string, unknown>).type === "web_search"
+    )
+  );
+}
+
 function isCodexResponsesLiteRequest(
   bodyInput: unknown,
-  clientHeaders?: Record<string, string> | null
+  clientHeaders?: Record<string, string> | null,
+  model?: unknown
 ): boolean {
+  // Hosted search cannot run from a Lite input prefix. Keep regular Responses.
+  if (codexRequestHasHostedWebSearch(bodyInput)) return false;
+  if (
+    bodyInput &&
+    typeof bodyInput === "object" &&
+    !Array.isArray(bodyInput) &&
+    (bodyInput as Record<string, unknown>)._omnirouteResponsesLite === true
+  ) {
+    return true;
+  }
+  if (isCodexResponsesLiteModel(model)) return true;
   const hasLiteHeader = Object.entries(clientHeaders ?? {}).some(
     ([key, value]) =>
       key.toLowerCase() === CODEX_RESPONSES_LITE_HEADER && isEnabledResponsesLiteFlag(value)
@@ -206,7 +245,7 @@ function enforceCodexResponsesLiteParallelToolCalls(
   model: unknown
 ): unknown {
   if (
-    !isCodexResponsesLiteRequest(bodyInput, clientHeaders) ||
+    !isCodexResponsesLiteRequest(bodyInput, clientHeaders, model) ||
     !bodyInput ||
     typeof bodyInput !== "object" ||
     Array.isArray(bodyInput) ||
@@ -216,8 +255,46 @@ function enforceCodexResponsesLiteParallelToolCalls(
   }
 
   const body = bodyInput as Record<string, unknown>;
-  if (body.parallel_tool_calls === false) return bodyInput;
-  return { ...body, parallel_tool_calls: false };
+  const marked = { ...body, _omnirouteResponsesLite: true };
+  if (body.parallel_tool_calls === false) return marked;
+  return { ...marked, parallel_tool_calls: false };
+}
+
+function applyCodexResponsesLiteWireShape(body: Record<string, unknown>): void {
+  const input = Array.isArray(body.input) ? body.input : body.input == null ? [] : [body.input];
+  const hasLitePrefix = input.some(
+    (item) =>
+      !!item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      (item as Record<string, unknown>).type === "additional_tools"
+  );
+  if (!hasLitePrefix) {
+    const instructions =
+      typeof body.instructions === "string" && body.instructions.trim()
+        ? body.instructions
+        : CODEX_CHAT_DEFAULT_INSTRUCTIONS;
+    const prefix: Record<string, unknown>[] = [
+      {
+        type: "additional_tools",
+        role: "developer",
+        tools: Array.isArray(body.tools) ? body.tools : [],
+      },
+    ];
+    if (instructions) {
+      prefix.push({
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: instructions }],
+      });
+    }
+    input.unshift(...prefix);
+  }
+  body.input = input;
+  body.instructions = "";
+  body.tools = null;
+  if (typeof body.tool_choice !== "string" || !body.tool_choice) body.tool_choice = "auto";
+  if (!isCodexDelegationDependentModel(body.model)) body.parallel_tool_calls = false;
 }
 
 export function getCodexUpstreamModel(model: unknown): string {
@@ -1516,6 +1593,17 @@ export class CodexExecutor extends BaseExecutor {
       defaultFunctionStrict: nativeCodexPassthrough ? undefined : false,
     });
 
+    // Responses Lite (catalog model, or the caller's own Lite header/metadata,
+    // which execute() already mirrored onto the body before this transform).
+    // Decide from the requested model: reasoning selection below strips the
+    // effort suffix and would hide the catalog alias. Hosted web_search opts
+    // out and keeps the regular Responses wire. Tools and instructions move
+    // into the input prefix; their top-level fields are cleared.
+    const responsesLite = isCodexResponsesLiteRequest(bodyInput, null, model);
+    if (responsesLite) {
+      applyCodexResponsesLiteWireShape(body);
+    }
+
     // Issue #806: Even for native passthrough, some clients (purist completions) might indiscriminately inject
     // a `messages` or `prompt` array which the strict Codex Responses schema rejects.
     delete body.messages;
@@ -1531,7 +1619,16 @@ export class CodexExecutor extends BaseExecutor {
     );
     // Native passthrough keeps the client's reasoning object as sent (a summary it did not
     // ask for is a rewrite); translated clients get summaries unless #18124 opted them out.
-    if (!nativeCodexPassthrough) ensureCodexReasoningSummary(body, skipReasoningSummaryDefaults);
+    if (!nativeCodexPassthrough && !responsesLite) {
+      ensureCodexReasoningSummary(body, skipReasoningSummaryDefaults);
+    }
+    if (responsesLite) {
+      const reasoning = body.reasoning;
+      if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)) {
+        delete (reasoning as Record<string, unknown>).summary;
+        (reasoning as Record<string, unknown>).context = "all_turns";
+      }
+    }
     if (isCompactRequest) {
       delete body.include;
     }
@@ -1597,6 +1694,7 @@ export class CodexExecutor extends BaseExecutor {
     });
 
     if (nativeCodexPassthrough) {
+      delete body._omnirouteResponsesLite;
       return body;
     }
 
@@ -1637,6 +1735,7 @@ export class CodexExecutor extends BaseExecutor {
       "_omnirouteResponsesStore",
     ]);
 
+    delete body._omnirouteResponsesLite;
     for (const key of Object.keys(body)) {
       if (!RESPONSES_API_ALLOWLIST.has(key)) {
         delete body[key];
