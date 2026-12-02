@@ -160,3 +160,58 @@ cosmetic/test-only adjustments not owned by contracts 1–5.
    update checks, outbound client headers and MCP/A2A metadata are unchanged.
    Files: `Dockerfile`, `next.config.mjs`, `src/shared/constants/appConfig.ts`,
    `src/shared/components/Sidebar.tsx`, `tests/unit/azox-display-version.test.ts`.
+
+## v3.8.54-azox.5 — event-loop stall fixes (2026-12-02)
+
+Production (server 152) and lab zbs2 both logged repeated multi-second event-loop
+stalls: `/healthz` went silent for 11–22 s while the process kept serving. These
+five fixes are the deployment fork's response; each one is independent and has
+its own regression test.
+
+1. **Per-frame usage estimation stall** (`open-sse/utils/usageEstimation.ts`,
+   `tests/unit/usage-estimation-frame-cost.test.ts`). Passthrough streams call
+   `sanitizePassthroughUsage` → `getAccountingUsage` for **every** upstream SSE
+   frame, and when the provider omits input tokens that path estimates them from
+   the whole request body. The estimator serialized and regex-tokenized the
+   multi-megabyte body on every call (~40 ms for 1.4 MB), so a ~300-frame stream
+   pinned the main thread for 11–22 s (~99% of profiler samples inside
+   `estimateInputTokens`). Replaced with a single allocation-free linear pass and
+   memoized per request body, so the cost is paid once per request.
+
+2. **Stall counters were invisible** (`src/lib/healthzLag.ts`,
+   `tests/unit/event-loop-stall-shared-state.test.ts`). The App Router bundles the
+   module more than once (instrumentation vs route handler), so the recorder
+   incremented a private copy while `/api/monitoring/health` read another that
+   stayed at zero — the endpoint reported `eventLoopStall.count: 0` through real
+   stalls. State moved to one `globalThis` object shared by every bundle copy.
+
+3. **Session affinity forced off in this fork** (`src/lib/db/settings.ts`,
+   `tests/unit/session-affinity-overlay-disabled.test.ts`). `getSettings()` forces
+   `sessionAffinityTtlMs = 0`, `promptCacheAffinityEnabled = false` and
+   `disableSessionStickiness = true` after persisted rows merge, so neither a
+   stored value nor a dashboard edit can re-enable pinning.
+   `OMNIROUTE_ALLOW_SESSION_AFFINITY=1` is the escape hatch used by the upstream
+   affinity suites. The old overlay's per-request `AFFINITY_TRACE` log line stays
+   removed (upstream never shipped it).
+
+4. **Zero-byte upstream held a fresh socket for 10 min**
+   (`open-sse/utils/directResponseStartTimeout.ts`,
+   `tests/unit/direct-response-retry-ceiling-180s.test.ts`). The fresh-socket retry
+   after a pooled response-start timeout used a flat 600 s ceiling; production
+   logged `[STREAM] ... 609208ms | disconnect: cancelled`. Default capped at 180 s
+   (the reasoning-readiness TTFB budget); `OMNIROUTE_DIRECT_RESPONSE_RETRY_TIMEOUT_MS`
+   still raises/lowers it and the ceiling never undercuts a higher flat floor.
+
+5. **Namespaced reasoning ids rejected upstream**
+   (`open-sse/services/responsesInputSanitizer.ts`,
+   `tests/unit/input-sanitizer-namespaced-reasoning-id.test.ts`). A Responses hop
+   through more than one gateway can return a reasoning item id like
+   `rs_<hex>:rs_<uuid>`; a colon is illegal in an item id and upstream rejects the
+   whole request. The item is dropped in the shared `sanitizeResponsesInputItems`
+   loop (rewriting the id is not a repair: the id is bound to
+   `encrypted_content`). Note this re-adds a behavior the v3.8.54 core overlay had
+   explicitly dropped — it is a live gateway defect, so it is back on purpose.
+
+Env/docs updated in the same change: `.env.example` and
+`docs/reference/ENVIRONMENT.md` document `OMNIROUTE_ALLOW_SESSION_AFFINITY` and the
+new 180 s retry default.
