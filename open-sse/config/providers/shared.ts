@@ -102,6 +102,12 @@ export interface RegistryModel {
    * reasoning_content instead of failing with a DeepSeek 400 (#2900).
    */
   interleavedField?: string;
+  /**
+   * Codex Responses Lite model. The executor moves tools and instructions into
+   * the input prefix and sends reasoning.context "all_turns" instead of the
+   * regular Responses wire. Hosted web_search stays on regular Responses.
+   */
+  responsesLite?: boolean;
   /** Per-model upstream header-response timeout override — precedes
    *  `RegistryEntry.timeoutMs` and the global `FETCH_TIMEOUT_MS` (#6354). */
   timeoutMs?: number;
