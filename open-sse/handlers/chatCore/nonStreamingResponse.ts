@@ -600,7 +600,7 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
     // web-search fallback has no client-side executor — the loop has to run here so the
     // search call is intercepted and a native web_search_call item is synthesised.
     const responsesWebSearchFallback =
-      webSearchFallbackPlan.enabled && sourceFormat === FORMATS.OPENAI_RESPONSES;
+      sourceFormat === FORMATS.OPENAI_RESPONSES && webSearchFallbackPlan?.enabled === true;
     let toolLoopEnabled = isServerOwnedToolLoopEnabled() || responsesWebSearchFallback;
     let postInjectionRequestIdentity = "";
     if (toolLoopEnabled) {

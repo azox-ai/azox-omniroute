@@ -8,6 +8,11 @@
 // with hundreds of frames pinned the main thread for tens of seconds and
 // `/healthz` stalled. The estimator is now a single linear pass and the result
 // is cached per request body.
+//
+// Upstream v3.8.55 (KEA-9197) estimates chat bodies from their prompt fields, so
+// the token-count oracle below is compared through the whole-body fallback path:
+// a body with no known prompt field (`payload` here) is still estimated from its
+// serialized JSON, which is exactly what the legacy estimator did.
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -92,7 +97,7 @@ test("linear estimator matches the legacy token counts", () => {
     JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
   ];
   for (const sample of samples) {
-    const body = { messages: [{ role: "user", content: sample }] };
+    const body = { payload: [{ role: "user", content: sample }] };
     assert.equal(
       estimateInputTokens(body),
       legacyEstimateInputTokens(body),
@@ -109,7 +114,7 @@ test("linear estimator matches the legacy token counts on random text", () => {
     for (let index = 0; index < length; index++) {
       text += ALPHABET[Math.floor(random() * ALPHABET.length)];
     }
-    const body = { messages: [{ role: "user", content: text }] };
+    const body = { payload: [{ role: "user", content: text }] };
     assert.equal(
       estimateInputTokens(body),
       legacyEstimateInputTokens(body),
@@ -122,7 +127,7 @@ test("tools split is unchanged", () => {
   const body = {
     model: "m",
     tools: [{ type: "function", name: "t", parameters: { type: "object", properties: {} } }],
-    messages: [{ role: "user", content: "use the tool" }],
+    payload: [{ role: "user", content: "use the tool" }],
   };
   assert.equal(estimateInputTokens(body), legacyEstimateInputTokens(body));
 });

@@ -161,6 +161,28 @@ cosmetic/test-only adjustments not owned by contracts 1–5.
    Files: `Dockerfile`, `next.config.mjs`, `src/shared/constants/appConfig.ts`,
    `src/shared/components/Sidebar.tsx`, `tests/unit/azox-display-version.test.ts`.
 
+#### v3.8.55 (`07315b10ac3293c54187b125a8041b097937bd19`)
+
+The overlay carries all six contracts listed above. Key integration points:
+
+| Contract                      | v3.8.55 adaptation                                                                                                                               | Regression coverage                                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| D1: Portal-managed OAuth      | Keep upstream Codex PAT refresh handling; Portal-managed OAuth still delegates refresh to Portal.                                                | `portal-managed-connection-health.test.ts`, `token-health-no-refresh-token-expired-5326.test.ts`                           |
+| D2: Portal push API           | Keep the upstream headless and quota-panel gates. Only the internal Portal route uses the Portal sync token in place of dashboard authorization. | `portal-sync-route.test.ts`, `portal-sync-metadata.test.ts`                                                                |
+| F4: Large terminal SSE events | Carry large terminal-event detection and upstream midstream-failure handling.                                                                    | `earlyStreamKeepalive-terminal.test.ts`, `early-stream-midstream-failure-17292.test.ts`                                    |
+| Codex web search              | Carry the `web_search_preview` canonicalization.                                                                                                 | `codex-web-search-compat.test.ts`                                                                                          |
+| Responses web-search fallback | Carry the server-owned tool loop and follow-up wire metadata.                                                                                    | `server-owned-tool-loop-gate.test.ts`, `server-owned-tool-loop-wire.test.ts`, `web-search-follow-up-wire-metadata.test.ts` |
+| Build version display         | Keep the upstream collapsed-sidebar accessibility label and display the Azox build version without changing protocol version metadata.           | `azox-display-version.test.ts`                                                                                             |
+
+The five v3.8.54-azox.5 runtime fixes below also carry forward. Apply the Azox
+session-affinity override after upstream merges stored settings. Retain upstream's
+prompt-content accounting (KEA-9197) and per-body cache (#20086), and use the Azox
+linear scan for text token estimation. The legacy tokenizer oracle applies to the
+whole-body fallback, not to chat bodies with recognized prompt fields.
+
+Before rollout, rehearse the upstream database migrations and restore a pre-upgrade
+backup with the prior image. Do not assume an older image can open the upgraded DB.
+
 ## v3.8.54-azox.5 — event-loop stall fixes (2026-12-02)
 
 Production (server 152) and lab zbs2 both logged repeated multi-second event-loop
@@ -204,7 +226,7 @@ its own regression test.
 
 5. **Namespaced reasoning ids rejected upstream**
    (`open-sse/services/responsesInputSanitizer.ts`,
-   `tests/unit/input-sanitizer-namespaced-reasoning-id.test.ts`). A Responses hop
+   `tests/unit/responses-input-sanitizer-namespaced-reasoning-id.test.ts`). A Responses hop
    through more than one gateway can return a reasoning item id like
    `rs_<hex>:rs_<uuid>`; a colon is illegal in an item id and upstream rejects the
    whole request. The item is dropped in the shared `sanitizeResponsesInputItems`
