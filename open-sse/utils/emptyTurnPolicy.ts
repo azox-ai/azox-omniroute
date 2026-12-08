@@ -6,6 +6,14 @@ import {
 
 type NativeProtocol = "openai" | "claude" | "openai-responses";
 type OutputItemCounts = { messages: number; reasoning: number; tools: number; other: number };
+type NativeSseState = {
+  openFrame: boolean;
+  sawDone: boolean;
+  disqualified: boolean;
+  claudeMessageStart: boolean;
+  claudeMessageStop: boolean;
+  claudeOpenBlocks: Set<number>;
+};
 type EmptyTurnExecution = {
   protocol: NativeProtocol;
   normalStop: boolean;
@@ -24,14 +32,7 @@ type EmptyTurnExecution = {
     toolArgumentDeltaEvents: number;
   };
   nativeStreamComplete: boolean;
-  sse: {
-    openFrame: boolean;
-    sawDone: boolean;
-    disqualified: boolean;
-    claudeMessageStart: boolean;
-    claudeMessageStop: boolean;
-    claudeOpenBlocks: Set<number>;
-  } | null;
+  sse: NativeSseState | null;
   unparsedFrames: number;
   oversizedFrames: number;
   outputTokens: number | null;
@@ -102,55 +103,72 @@ function executionProtocol(response: Response, requestUrl: string): NativeProtoc
 // treating them as a normal end would silently hand back a truncated answer.
 const NORMAL_CLAUDE_STOP_REASONS = new Set(["end_turn", "stop_sequence", "refusal"]);
 
+function isOrdinaryClaudeStop(reason: unknown): boolean {
+  return reason === "end_turn" || reason === "stop_sequence";
+}
+
+function isEmptyClaudeText(
+  value: Record<string, unknown> | undefined,
+  type: "text" | "text_delta"
+): boolean {
+  return value?.type === type && !nonemptyText(value.text);
+}
+
+function observeClaudeBlock(
+  sse: NativeSseState,
+  data: Record<string, unknown>,
+  delta: Record<string, unknown> | undefined
+) {
+  const { type, index } = data;
+  const openBlocks = sse.claudeOpenBlocks;
+  if (type === "content_block_start") {
+    const block = data.content_block as Record<string, unknown> | undefined;
+    if (typeof index !== "number" || !isEmptyClaudeText(block, "text") || openBlocks.has(index)) {
+      sse.disqualified = true;
+    } else {
+      openBlocks.add(index);
+    }
+  } else if (type === "content_block_delta") {
+    if (
+      typeof index !== "number" ||
+      !openBlocks.has(index) ||
+      !isEmptyClaudeText(delta, "text_delta")
+    ) {
+      sse.disqualified = true;
+    }
+  } else if (
+    type === "content_block_stop" &&
+    (typeof index !== "number" || !openBlocks.delete(index))
+  ) {
+    sse.disqualified = true;
+  }
+}
+
+function observeClaudeMessage(
+  sse: NativeSseState,
+  type: unknown,
+  reason: unknown,
+  hasContent: boolean
+) {
+  if (type === "message_start") sse.claudeMessageStart = true;
+  if (reason != null && !isOrdinaryClaudeStop(reason)) sse.disqualified = true;
+  if (type === "message_stop") {
+    sse.claudeMessageStop = true;
+    if (!sse.claudeMessageStart || sse.claudeOpenBlocks.size > 0) sse.disqualified = true;
+  }
+  if (type === "message" || hasContent) sse.disqualified = true;
+}
+
 function observeClaudePayload(state: EmptyTurnExecution, data: Record<string, unknown>) {
-  if (
-    data.type === "content_block_start" ||
-    (Array.isArray(data.content) && data.content.length > 0)
-  )
-    state.openedBlock = true;
+  const hasContent = Array.isArray(data.content) && data.content.length > 0;
+  if (data.type === "content_block_start" || hasContent) state.openedBlock = true;
   const delta = data.delta as Record<string, unknown> | undefined;
   const reason = data.stop_reason ?? delta?.stop_reason;
   if (NORMAL_CLAUDE_STOP_REASONS.has(reason as string)) state.normalStop = true;
   if (typeof reason === "string") state.terminalStatus = safeStopReason(reason);
-  const sse = state.sse;
-  if (sse) {
-    if (data.type === "message_start") sse.claudeMessageStart = true;
-    if (reason != null && reason !== "end_turn" && reason !== "stop_sequence") {
-      sse.disqualified = true;
-    }
-    const block = data.content_block as Record<string, unknown> | undefined;
-    if (data.type === "content_block_start") {
-      if (
-        typeof data.index !== "number" ||
-        block?.type !== "text" ||
-        nonemptyText(block.text) ||
-        sse.claudeOpenBlocks.has(data.index)
-      ) {
-        sse.disqualified = true;
-      } else {
-        sse.claudeOpenBlocks.add(data.index);
-      }
-    } else if (data.type === "content_block_delta") {
-      if (
-        typeof data.index !== "number" ||
-        !sse.claudeOpenBlocks.has(data.index) ||
-        delta?.type !== "text_delta" ||
-        nonemptyText(delta.text)
-      ) {
-        sse.disqualified = true;
-      }
-    } else if (data.type === "content_block_stop") {
-      if (typeof data.index !== "number" || !sse.claudeOpenBlocks.delete(data.index)) {
-        sse.disqualified = true;
-      }
-    }
-    if (data.type === "message_stop") {
-      sse.claudeMessageStop = true;
-      if (!sse.claudeMessageStart || sse.claudeOpenBlocks.size > 0) sse.disqualified = true;
-    }
-    if (data.type === "message" || (Array.isArray(data.content) && data.content.length > 0)) {
-      sse.disqualified = true;
-    }
+  if (state.sse) {
+    observeClaudeBlock(state.sse, data, delta);
+    observeClaudeMessage(state.sse, data.type, reason, hasContent);
   }
   if (data.type === "message_stop" || data.type === "message") {
     state.messageStop = true;
@@ -326,20 +344,22 @@ function observePayload(state: EmptyTurnExecution, value: unknown) {
   }
 }
 
+function observeSseFraming(sse: NativeSseState, part: string, json: string) {
+  if (part === "") sse.openFrame = false;
+  else if (part.startsWith("data:") || part.startsWith("event:")) sse.openFrame = true;
+  if (
+    part.startsWith("event:") &&
+    /^(?:error|response\.(?:failed|incomplete|refusal\.\w+))$/.test(part.slice(6).trim())
+  ) {
+    sse.disqualified = true;
+  }
+  if (json === "[DONE]") sse.sawDone = true;
+  else if (json && sse.sawDone) sse.disqualified = true;
+}
+
 function observePart(state: EmptyTurnExecution, part: string, isSse: boolean) {
   const json = isSse ? (part.startsWith("data:") ? part.slice(5).trim() : "") : part;
-  if (state.sse) {
-    if (part === "") state.sse.openFrame = false;
-    else if (part.startsWith("data:") || part.startsWith("event:")) state.sse.openFrame = true;
-    if (
-      part.startsWith("event:") &&
-      /^(?:error|response\.(?:failed|incomplete|refusal\.\w+))$/.test(part.slice(6).trim())
-    ) {
-      state.sse.disqualified = true;
-    }
-    if (json === "[DONE]") state.sse.sawDone = true;
-    else if (json && state.sse.sawDone) state.sse.disqualified = true;
-  }
+  if (state.sse) observeSseFraming(state.sse, part, json);
   if (!json || json === "[DONE]") return;
   try {
     const payload: unknown = JSON.parse(json);
@@ -353,22 +373,8 @@ function observePart(state: EmptyTurnExecution, part: string, isSse: boolean) {
   }
 }
 
-export function markEmptyTurnExecution(
-  response: Response,
-  requestUrl: string,
-  credentials: Record<string, unknown>
-): Response {
-  if (
-    !response.ok ||
-    !response.body ||
-    !credentials?.connectionId ||
-    !(credentials.apiKey || credentials.accessToken)
-  )
-    return response;
-  const protocol = executionProtocol(response, requestUrl);
-  if (!protocol) return response;
-  const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
-  const state: EmptyTurnExecution = {
+function createEmptyTurnExecution(protocol: NativeProtocol, isSse: boolean): EmptyTurnExecution {
+  return {
     protocol,
     normalStop: false,
     messageStop: false,
@@ -401,6 +407,24 @@ export function markEmptyTurnExecution(
     outputTokens: null,
     reasoningTokens: null,
   };
+}
+
+export function markEmptyTurnExecution(
+  response: Response,
+  requestUrl: string,
+  credentials: Record<string, unknown>
+): Response {
+  if (
+    !response.ok ||
+    !response.body ||
+    !credentials?.connectionId ||
+    !(credentials.apiKey || credentials.accessToken)
+  )
+    return response;
+  const protocol = executionProtocol(response, requestUrl);
+  if (!protocol) return response;
+  const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
+  const state = createEmptyTurnExecution(protocol, isSse);
   const decoder = new TextDecoder();
   let pending = "";
   function consume(text: string, done = false) {
@@ -471,12 +495,16 @@ export function hasCleanEmptyStreamTerminal(response: Response): boolean {
   )
     return false;
 
+  return hasOrdinarySseTerminal(state, sse);
+}
+
+function hasOrdinarySseTerminal(state: EmptyTurnExecution, sse: NativeSseState): boolean {
   switch (state.protocol) {
     case "claude":
       return (
         sse.claudeMessageStop &&
         sse.claudeOpenBlocks.size === 0 &&
-        (state.terminalStatus === "end_turn" || state.terminalStatus === "stop_sequence")
+        isOrdinaryClaudeStop(state.terminalStatus)
       );
     case "openai-responses":
       return (
