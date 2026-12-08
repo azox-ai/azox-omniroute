@@ -17,6 +17,7 @@ import {
   type CodexConnectionFence,
 } from "@/lib/db/codexConnectionFences";
 import { parseTokenExpiryMs } from "@/lib/tokenHealthCheckExpiry";
+import { isPortalManagedConnection } from "@/lib/providers/portalManagedConnection";
 import { resolveProxyForConnection } from "@/lib/db/settings";
 import { resolveProxyForProvider, hasBlockingProxyAssignment } from "@/lib/db/proxies";
 import {
@@ -490,6 +491,14 @@ async function checkAndRefreshTokenInner(provider: string, credentials: any, for
     resultFence = committed;
     return true;
   };
+
+  // LLM Portal owns the rotating refresh token for its rows and pushes a fresh
+  // access token on its own schedule. A local proactive refresh would present a
+  // token the Portal already rotated past, so skip it entirely.
+  if (isPortalManagedConnection(credentials)) {
+    return credentials;
+  }
+
   let updatedCredentials = { ...credentials };
 
   // Check regular token expiry. Use the provider-specific lead time so rotating-

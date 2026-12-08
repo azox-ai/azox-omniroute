@@ -45,6 +45,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 
 // NOTE: every module that transitively touches src/lib/db/core.ts (which
 // resolves DATA_DIR at MODULE-LOAD time, not lazily) must be imported
@@ -98,7 +99,8 @@ test.after(async () => {
 
 // ── 1. generic (non-Codex) provider now honors the TTL ──────────────────────
 
-test("#7274 a non-Codex provider with sessionAffinityTtlMs > 0 persists and reuses a pin", async () => {
+test("#7274 a non-Codex provider with sessionAffinityTtlMs > 0 persists and reuses a pin", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({ sessionAffinityTtlMs: 60_000 });
 
   const connectionA = await seedConnection("glm", { name: "glm-affinity-a" });
@@ -133,7 +135,8 @@ test("#7274 a non-Codex provider with sessionAffinityTtlMs > 0 persists and reus
   );
 });
 
-test("#7274 a non-Codex provider stays unpinned when sessionAffinityTtlMs is 0 (disabled by default)", async () => {
+test("#7274 a non-Codex provider stays unpinned when sessionAffinityTtlMs is 0 (disabled by default)", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({ sessionAffinityTtlMs: 0 });
 
   const connectionA = await seedConnection("anthropic", { name: "anthropic-no-affinity-a" });

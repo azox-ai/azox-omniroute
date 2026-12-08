@@ -11,6 +11,7 @@ import type { CliproxyManagementHealthCache } from "../../../src/lib/services/cl
 import type { ResilienceSettings } from "../../../src/lib/resilience/settings";
 import type { ContextRelayConfig, UniversalHandoffConfig } from "../contextHandoff.ts";
 import type { ComboErrorEntry } from "./comboErrorAggregation.ts";
+import type { createFinalEmptyStream } from "./finalEmptyStream.ts";
 import type { ResetWindowConfig } from "./quotaScoring.ts";
 import type { ReasoningCheckpoint } from "./reasoningCheckpoint.ts";
 import type { ResponseValidationConfig } from "./responseValidation.ts";
@@ -163,4 +164,5 @@ export interface ExecuteTargetAttemptOptions {
   targetForAttempt: ResolvedComboTarget;
   profile: unknown;
   protectedPriorityTarget: boolean;
+  finalEmptyStream?: ReturnType<typeof createFinalEmptyStream>;
 }

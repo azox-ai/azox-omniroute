@@ -87,7 +87,11 @@ import {
   releaseRejectedQualityResponse,
 } from "./validateQuality.ts";
 import { isTrustedEmptyTurn } from "./emptyTurnTrust.ts";
-import { getEmptyTurnDiagnostics } from "../../utils/emptyTurnPolicy.ts";
+import {
+  getEmptyTurnDiagnostics,
+  hasCleanEmptyStreamTerminal,
+} from "../../utils/emptyTurnPolicy.ts";
+import { isNoReplayResponse } from "../../utils/noReplayResponse.ts";
 import {
   isTruncatedComboAttempt,
   recordTruncatedStreamAttempt,
@@ -185,6 +189,8 @@ export async function executeTargetAttempt(
     if (state.comboExpired || targetSignal?.aborted) return null;
     state.globalAttempts++;
     if (state.globalAttempts > maxGlobalAttempts) {
+      const final = opts.finalEmptyStream?.take();
+      if (final) return { ok: true, response: final };
       deps.log.warn(
         "COMBO",
         `Maximum combo attempts (${maxGlobalAttempts}) exceeded across all targets and fallbacks. Terminating loop to prevent runaway background requests.`
@@ -380,6 +386,8 @@ export async function executeTargetAttempt(
       effectiveComboStrategy: deps.strategy,
       failoverBeforeRetry: deps.config.failoverBeforeRetry,
     };
+    const emptyStreamAttempt = opts.finalEmptyStream?.beginAttempt();
+    if (emptyStreamAttempt?.replaced) state.fallbackCount++;
     const result = await dispatchHeldReasoning(
       opts,
       markCheckpointResumeBody(opts, attemptBody, dispatchTarget),
@@ -432,7 +440,8 @@ export async function executeTargetAttempt(
             ? deps.signal
             : null,
         await isTrustedEmptyTurn(provider, result, target.connectionId),
-        preContentTransportRecovery
+        preContentTransportRecovery,
+        emptyStreamAttempt ? () => hasCleanEmptyStreamTerminal(result) : undefined
       );
       releaseQualityClone(qualityClone, result, quality);
       if (preContentTransportRecovery && deps.signal?.aborted) {
@@ -561,6 +570,17 @@ export async function executeTargetAttempt(
           continue;
         }
         return protectedPriorityTarget ? qualityValidationFailure(quality) : null;
+      }
+
+      if (
+        quality.cleanEmptyStream &&
+        emptyStreamAttempt &&
+        !protectedPriorityTarget &&
+        !isNoReplayResponse(result)
+      ) {
+        state.recordedAttempts++;
+        emptyStreamAttempt.defer(result);
+        return null;
       }
 
       // #13954 (opt-in): a quality-valid 200 that narrates instead of calling the next tool.
