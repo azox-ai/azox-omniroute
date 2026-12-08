@@ -170,6 +170,19 @@ function normalizeAdditionalTools(input: unknown): void {
   }
 }
 
+// Live requests use the canonical hosted type; compaction replays keep the
+// versioned type that matches their historical web_search_call items.
+function canonicalizeHostedWebSearch(
+  tool: Record<string, unknown>,
+  preserveVersion?: boolean
+): boolean {
+  if (preserveVersion || typeof tool.type !== "string" || !LEGACY_WEB_SEARCH_TYPE.test(tool.type)) {
+    return false;
+  }
+  tool.type = "web_search";
+  return true;
+}
+
 export function normalizeCodexTools(
   body: Record<string, unknown>,
   options?: {
@@ -233,14 +246,7 @@ export function normalizeCodexTools(
       if (!toolType || hasFunctionObject || hasName) {
         return false;
       }
-      // Canonicalize the preview spellings upstream no longer accepts, keeping the
-      // call's search controls. A compaction replay keeps its original versioned
-      // type (hostedToolTypes already declares it) so the historical tool still
-      // matches the replayed `web_search_call` items.
-      if (LEGACY_WEB_SEARCH_TYPE.test(toolType) && !options?.preserveWebSearchPreviewVersion) {
-        tool.type = "web_search";
-        return true;
-      }
+      if (canonicalizeHostedWebSearch(tool, options?.preserveWebSearchPreviewVersion)) return true;
       if (hostedToolTypes.has(toolType)) {
         // #2980: drop the CLI-injected image_generation tool for free-plan
         // accounts, which can't run it server-side (upstream 400 otherwise).
@@ -337,16 +343,8 @@ export function normalizeCodexTools(
     !Array.isArray(body.tool_choice)
   ) {
     const toolChoice = body.tool_choice as Record<string, unknown>;
-    // `tool_choice` names the same hosted tool, so it needs the same canonicalization
-    // as the tool itself — otherwise upstream rejects the preview spelling it was
-    // just told is not a valid tool.
-    if (
-      typeof toolChoice.type === "string" &&
-      LEGACY_WEB_SEARCH_TYPE.test(toolChoice.type) &&
-      !options?.preserveWebSearchPreviewVersion
-    ) {
-      toolChoice.type = "web_search";
-    }
+    // `tool_choice` must name the same hosted type as the tool itself.
+    canonicalizeHostedWebSearch(toolChoice, options?.preserveWebSearchPreviewVersion);
     if (toolChoice.type === "function") {
       const rawName = typeof toolChoice.name === "string" ? toolChoice.name.trim() : "";
       if (!rawName || !validToolNames.has(rawName)) {

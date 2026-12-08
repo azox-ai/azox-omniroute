@@ -48,6 +48,15 @@ function unauthorized() {
   return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 }
 
+function normalizePushMetadata(value: unknown): Record<string, unknown> {
+  const metadata =
+    value && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
+  delete metadata.portalExternalId;
+  delete metadata.portalTokenVersion;
+  delete metadata.portalPayloadHash;
+  return metadata;
+}
+
 function normalizeBody(body: Record<string, unknown>) {
   const provider = body.provider;
   const accessToken = body.accessToken;
@@ -58,13 +67,7 @@ function normalizeBody(body: Record<string, unknown>) {
   if (!Number.isSafeInteger(tokenVersion) || Number(tokenVersion) < 1)
     throw new Error("tokenVersion is invalid");
   if (!Number.isFinite(expiresAt.getTime())) throw new Error("expiresAt is invalid");
-  const providerSpecificData =
-    body.providerSpecificData && typeof body.providerSpecificData === "object"
-      ? { ...(body.providerSpecificData as Record<string, unknown>) }
-      : {};
-  delete providerSpecificData.portalExternalId;
-  delete providerSpecificData.portalTokenVersion;
-  delete providerSpecificData.portalPayloadHash;
+  const providerSpecificData = normalizePushMetadata(body.providerSpecificData);
   return {
     provider: String(provider),
     accessToken,
@@ -79,6 +82,27 @@ function normalizeBody(body: Record<string, unknown>) {
     tokenType: typeof body.tokenType === "string" ? body.tokenType : undefined,
     providerSpecificData,
   };
+}
+
+function invalidPush(field: PropertyKey | undefined) {
+  let error: string;
+  switch (field) {
+    case "provider":
+      error = "Unsupported provider";
+      break;
+    case "accessToken":
+      error = "accessToken is required";
+      break;
+    case "tokenVersion":
+      error = "tokenVersion is invalid";
+      break;
+    case "expiresAt":
+      error = "expiresAt is invalid";
+      break;
+    default:
+      error = "Invalid request";
+  }
+  return NextResponse.json({ error }, { status: 400 });
 }
 
 export async function PUT(
@@ -106,20 +130,7 @@ export async function PUT(
       { status: 400 }
     );
   const parsed = portalConnectionSchema.safeParse(body);
-  if (!parsed.success) {
-    const field = parsed.error.issues[0]?.path[0];
-    const error =
-      field === "provider"
-        ? "Unsupported provider"
-        : field === "accessToken"
-          ? "accessToken is required"
-          : field === "tokenVersion"
-            ? "tokenVersion is invalid"
-            : field === "expiresAt"
-              ? "expiresAt is invalid"
-              : "Invalid request";
-    return NextResponse.json({ error }, { status: 400 });
-  }
+  if (!parsed.success) return invalidPush(parsed.error.issues[0]?.path[0]);
   const input = normalizeBody(parsed.data);
   const connectionName = resolvePortalConnectionName(input.displayName, input.name);
   const result = upsertPortalProviderConnection(externalId, {

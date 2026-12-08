@@ -904,119 +904,143 @@ function portalPushMatches(existing: JsonRecord, input: PortalConnectionPush): b
   );
 }
 
+function buildPortalPushFields(
+  externalId: string,
+  input: PortalConnectionPush,
+  metadata: JsonRecord,
+  payloadHash: string
+): JsonRecord {
+  const providerSpecificData: JsonRecord = {
+    ...metadata,
+    ...input.providerSpecificData,
+    portalExternalId: externalId,
+    portalTokenVersion: input.tokenVersion,
+    portalPayloadHash: payloadHash,
+  };
+  delete providerSpecificData.expiredRetry;
+  delete providerSpecificData.refreshCircuit;
+  return {
+    accessToken: input.accessToken,
+    refreshToken: null,
+    expiresAt: input.expiresAt,
+    tokenExpiresAt: input.expiresAt,
+    isActive: input.enabled,
+    testStatus: "active",
+    providerSpecificData: normalizeConnectionProviderSpecificData(
+      input.provider,
+      providerSpecificData,
+      input,
+      metadata
+    ),
+    ...(input.email !== undefined ? { email: input.email } : {}),
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+    ...(input.idToken !== undefined ? { idToken: input.idToken } : {}),
+    ...(input.scope !== undefined ? { scope: input.scope } : {}),
+    ...(input.tokenType !== undefined ? { tokenType: input.tokenType } : {}),
+  };
+}
+
+function persistPortalPush(
+  db: DbLike,
+  input: PortalConnectionPush,
+  row: JsonRecord,
+  current: JsonRecord | null,
+  fields: JsonRecord,
+  now: string
+): string {
+  if (current) {
+    const id = String(current.id);
+    reconcileCodexUsageHistory(db, {
+      connectionId: id,
+      existing: row,
+      merged: { ...current, ...fields },
+    });
+    _updateConnectionRow(
+      db,
+      id,
+      encryptConnectionFields({
+        ...current,
+        ...fields,
+        lastError: null,
+        lastErrorAt: null,
+        lastErrorType: null,
+        lastErrorSource: null,
+        errorCode: null,
+        expiredRetryCount: null,
+        expiredRetryAt: null,
+        rateLimitedUntil: null,
+        backoffLevel: 0,
+        updatedAt: now,
+      })
+    );
+    return id;
+  }
+  const id = uuidv4();
+  const max = db
+    .prepare("SELECT MAX(priority) as maxP FROM provider_connections WHERE provider = ?")
+    .get(input.provider) as JsonRecord | undefined;
+  _insertConnectionRow(
+    db,
+    encryptConnectionFields({
+      id,
+      provider: input.provider,
+      authType: "oauth",
+      name: input.name || input.email || input.displayName || null,
+      priority: toNumberOrZero(toRecord(max).maxP) + 1,
+      createdAt: now,
+      updatedAt: now,
+      proxyEnabled: true,
+      perKeyProxyEnabled: false,
+      ...fields,
+    })
+  );
+  return id;
+}
+
+function applyPortalPush(
+  db: DbLike,
+  externalId: string,
+  input: PortalConnectionPush
+): PortalConnectionPushResult {
+  const rows = db
+    .prepare(
+      "SELECT * FROM provider_connections WHERE json_extract(provider_specific_data, '$.portalExternalId') = ?"
+    )
+    .all(externalId) as JsonRecord[];
+  // Never pick an arbitrary row if historical data contains a duplicate external ID.
+  if (rows.length > 1) throw new Error("Duplicate Portal external ID");
+  const row = rows[0];
+  const current = row ? toRecord(rowToCamel(row)) : null;
+  const metadata = current ? toRecord(current.providerSpecificData) : {};
+  const version = Number(metadata.portalTokenVersion || 0);
+  const payloadHash = portalPayloadHash(input);
+  if (current && input.tokenVersion < version) return { status: "stale", tokenVersion: version };
+  if (current && current.provider !== input.provider)
+    return { status: "provider_changed", tokenVersion: version };
+  if (current && input.tokenVersion === version) {
+    const plaintext = decryptConnectionFields({ ...current });
+    if (
+      (typeof metadata.portalPayloadHash === "string" &&
+        metadata.portalPayloadHash !== payloadHash) ||
+      !portalPushMatches(plaintext, input)
+    )
+      return { status: "conflict", tokenVersion: version };
+  }
+
+  const now = new Date().toISOString();
+  const fields = buildPortalPushFields(externalId, input, metadata, payloadHash);
+  const id = persistPortalPush(db, input, row, current, fields, now);
+  return { status: "ok", id };
+}
+
 /** Holds the SQLite write lock through lookup, version check, and persistence. */
 export function upsertPortalProviderConnection(
   externalId: string,
   input: PortalConnectionPush
 ): PortalConnectionPushResult {
   const db = getDbInstance() as unknown as DbLike;
-  const result = db
-    .transaction((): PortalConnectionPushResult => {
-      const rows = db
-        .prepare(
-          "SELECT * FROM provider_connections WHERE json_extract(provider_specific_data, '$.portalExternalId') = ?"
-        )
-        .all(externalId) as JsonRecord[];
-      // Never pick an arbitrary row if historical data contains a duplicate external ID.
-      if (rows.length > 1) throw new Error("Duplicate Portal external ID");
-      const row = rows[0];
-      const current = row ? toRecord(rowToCamel(row)) : null;
-      const metadata = current ? toRecord(current.providerSpecificData) : {};
-      const version = Number(metadata.portalTokenVersion || 0);
-      const payloadHash = portalPayloadHash(input);
-      if (current && input.tokenVersion < version)
-        return { status: "stale", tokenVersion: version };
-      if (current && current.provider !== input.provider)
-        return { status: "provider_changed", tokenVersion: version };
-      if (current && input.tokenVersion === version) {
-        const plaintext = decryptConnectionFields({ ...current });
-        if (
-          (typeof metadata.portalPayloadHash === "string" &&
-            metadata.portalPayloadHash !== payloadHash) ||
-          !portalPushMatches(plaintext, input)
-        )
-          return { status: "conflict", tokenVersion: version };
-      }
-
-      const providerSpecificData: JsonRecord = {
-        ...metadata,
-        ...input.providerSpecificData,
-        portalExternalId: externalId,
-        portalTokenVersion: input.tokenVersion,
-        portalPayloadHash: payloadHash,
-      };
-      delete providerSpecificData.expiredRetry;
-      delete providerSpecificData.refreshCircuit;
-      const now = new Date().toISOString();
-      const fields = {
-        accessToken: input.accessToken,
-        refreshToken: null,
-        expiresAt: input.expiresAt,
-        tokenExpiresAt: input.expiresAt,
-        isActive: input.enabled,
-        testStatus: "active",
-        providerSpecificData: normalizeConnectionProviderSpecificData(
-          input.provider,
-          providerSpecificData,
-          input,
-          metadata
-        ),
-        ...(input.email !== undefined ? { email: input.email } : {}),
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
-        ...(input.idToken !== undefined ? { idToken: input.idToken } : {}),
-        ...(input.scope !== undefined ? { scope: input.scope } : {}),
-        ...(input.tokenType !== undefined ? { tokenType: input.tokenType } : {}),
-      };
-      if (current) {
-        const id = String(current.id);
-        reconcileCodexUsageHistory(db, {
-          connectionId: id,
-          existing: row,
-          merged: { ...current, ...fields },
-        });
-        _updateConnectionRow(
-          db,
-          id,
-          encryptConnectionFields({
-            ...current,
-            ...fields,
-            lastError: null,
-            lastErrorAt: null,
-            lastErrorType: null,
-            lastErrorSource: null,
-            errorCode: null,
-            expiredRetryCount: null,
-            expiredRetryAt: null,
-            rateLimitedUntil: null,
-            backoffLevel: 0,
-            updatedAt: now,
-          })
-        );
-        return { status: "ok", id };
-      }
-      const id = uuidv4();
-      const max = db
-        .prepare("SELECT MAX(priority) as maxP FROM provider_connections WHERE provider = ?")
-        .get(input.provider) as JsonRecord | undefined;
-      _insertConnectionRow(
-        db,
-        encryptConnectionFields({
-          id,
-          provider: input.provider,
-          authType: "oauth",
-          name: input.name || input.email || input.displayName || null,
-          priority: toNumberOrZero(toRecord(max).maxP) + 1,
-          createdAt: now,
-          updatedAt: now,
-          proxyEnabled: true,
-          perKeyProxyEnabled: false,
-          ...fields,
-        })
-      );
-      return { status: "ok", id };
-    })
-    .immediate();
+  const result = db.transaction(() => applyPortalPush(db, externalId, input)).immediate();
   if (result.status === "ok") {
     backupDbFile("pre-write");
     invalidateDbCache("connections");

@@ -1387,6 +1387,13 @@ export class CodexExecutor extends BaseExecutor {
       return null;
     }
     const result = await getAccessToken("codex", credentials, log);
+    return this.resolveRefreshResult(result, log);
+  }
+
+  private resolveRefreshResult(
+    result: Awaited<ReturnType<typeof getAccessToken>>,
+    log?: ExecutorLog | null
+  ) {
     if (!result) {
       log?.warn?.("TOKEN_REFRESH", "Codex: token refresh failed — re-authentication required");
       return null;

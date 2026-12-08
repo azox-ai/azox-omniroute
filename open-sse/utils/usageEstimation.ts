@@ -76,53 +76,29 @@ function estimateTokenCount(text: unknown) {
   let previousWasLower = false;
 
   for (let i = 0; i < text.length; i++) {
-    const unit = text.charCodeAt(i);
+    const codePoint = text.codePointAt(i)!;
 
-    // Astral code points (surrogate pair): kept in the non-CJK text by the
-    // original replace() and split into two punctuation tokens by the
-    // non-`u` regex — preserve that count.
-    if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
-      const low = text.charCodeAt(i + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        const codePoint = ((unit - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
-        if (isCjkCodePoint(codePoint)) cjkCount += 1;
-        boundaryTokens += 2;
-        inWord = false;
-        previousWasLower = false;
-        i += 1;
-        continue;
-      }
-    }
-
-    if (isCjkCodePoint(unit)) {
-      cjkCount += 1;
-      inWord = false;
-      previousWasLower = false;
+    if (isWordCodeUnit(codePoint)) {
+      // camelCase transition splits the word into two sub-word pieces.
+      if (!inWord || (previousWasLower && isUpperLatin(codePoint))) boundaryTokens += 1;
+      inWord = true;
+      previousWasLower = isLowerLatin(codePoint);
       continue;
     }
 
-    if (isWordCodeUnit(unit)) {
-      if (!inWord) {
-        boundaryTokens += 1;
-        inWord = true;
-      } else if (previousWasLower && isUpperLatin(unit)) {
-        // camelCase transition splits the word into two sub-word pieces.
-        boundaryTokens += 1;
-      }
-      previousWasLower = isLowerLatin(unit);
-      continue;
-    }
-
-    if (isWhitespaceCodeUnit(unit)) {
-      inWord = false;
-      previousWasLower = false;
-      continue;
-    }
-
-    // Punctuation / symbols are one token each.
     inWord = false;
     previousWasLower = false;
-    boundaryTokens += 1;
+    const cjk = isCjkCodePoint(codePoint);
+    if (cjk) cjkCount += 1;
+
+    // Astral code points also count as two punctuation tokens, matching the
+    // original non-`u` regex, which did not remove surrogate pairs.
+    if (codePoint > 0xffff) {
+      boundaryTokens += 2;
+      i += 1;
+    } else if (!cjk && !isWhitespaceCodeUnit(codePoint)) {
+      boundaryTokens += 1;
+    }
   }
 
   // Apply sub-word correction: BPE tokenizers often split long words
