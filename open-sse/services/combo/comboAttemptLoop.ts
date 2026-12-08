@@ -64,6 +64,8 @@ import {
 } from "./comboPredicates.ts";
 import { collectCircuitOpenExclusions, evaluateExecuteTargetGates } from "./executeTargetGates.ts";
 import { executeTargetAttempt } from "./executeTargetAttempt.ts";
+import { createFinalEmptyStream } from "./finalEmptyStream.ts";
+import { isEmptyStreamSiblingRecoveryEnabled } from "../streamRecovery.ts";
 import { wrapComboAttemptForResume } from "./streamCheckpointAttempt.ts";
 import type { ResolvedComboTarget } from "./types.ts";
 import { buildComboDiag } from "./executeTargetClassify.ts";
@@ -236,6 +238,13 @@ export async function dispatchWithCooldownRetry(opts: {
   extra: DispatchWithCooldownRetryExtra;
 }): Promise<Response> {
   const { state, deps, extra } = opts;
+  const finalEmptyStream =
+    deps.strategy === "priority" &&
+    deps.clientRequestedStream &&
+    !deps.clientManagedResponsesContext &&
+    isEmptyStreamSiblingRecoveryEnabled()
+      ? createFinalEmptyStream()
+      : undefined;
   // #7360: persist lastStatus/earliestRetryAfter across set retries; reset
   // only on a fresh dispatch (including cooldown-aware re-dispatch).
   state.lastError = null;
@@ -408,6 +417,7 @@ export async function dispatchWithCooldownRetry(opts: {
           targetForAttempt: gate.targetForAttempt,
           profile: gate.profile,
           protectedPriorityTarget: gate.protectedPriorityTarget,
+          finalEmptyStream,
         });
         return wrapComboAttemptForResume(attempted, {
           index: i,
@@ -639,6 +649,11 @@ export async function dispatchWithCooldownRetry(opts: {
             type: "server_error",
           }
         );
+      }
+
+      if (!deps.signal?.aborted) {
+        const final = finalEmptyStream?.take();
+        if (final) return final;
       }
 
       // All models failed in this set try
@@ -982,6 +997,7 @@ export async function dispatchWithCooldownRetry(opts: {
       buildNoUpstreamResponseDiagnostics(state.orderedTargets.length)
     );
   } finally {
+    finalEmptyStream?.discard();
     // #11804: always release the loop-safety timer. Covering every exit path by
     // construction here means a future `return` added to this function cannot
     // silently reintroduce the leak.
