@@ -1,5 +1,8 @@
 import { getRegistryEntry } from "../config/providerRegistry.ts";
-import { inheritTruncatedStreamPolicy } from "./truncatedStreamPolicy.ts";
+import {
+  inheritTruncatedStreamPolicy,
+  isTruncatedStreamResponse,
+} from "./truncatedStreamPolicy.ts";
 
 type NativeProtocol = "openai" | "claude" | "openai-responses";
 type OutputItemCounts = { messages: number; reasoning: number; tools: number; other: number };
@@ -21,6 +24,14 @@ type EmptyTurnExecution = {
     toolArgumentDeltaEvents: number;
   };
   nativeStreamComplete: boolean;
+  sse: {
+    openFrame: boolean;
+    sawDone: boolean;
+    disqualified: boolean;
+    claudeMessageStart: boolean;
+    claudeMessageStop: boolean;
+    claudeOpenBlocks: Set<number>;
+  } | null;
   unparsedFrames: number;
   oversizedFrames: number;
   outputTokens: number | null;
@@ -101,6 +112,46 @@ function observeClaudePayload(state: EmptyTurnExecution, data: Record<string, un
   const reason = data.stop_reason ?? delta?.stop_reason;
   if (NORMAL_CLAUDE_STOP_REASONS.has(reason as string)) state.normalStop = true;
   if (typeof reason === "string") state.terminalStatus = safeStopReason(reason);
+  const sse = state.sse;
+  if (sse) {
+    if (data.type === "message_start") sse.claudeMessageStart = true;
+    if (reason != null && reason !== "end_turn" && reason !== "stop_sequence") {
+      sse.disqualified = true;
+    }
+    const block = data.content_block as Record<string, unknown> | undefined;
+    if (data.type === "content_block_start") {
+      if (
+        typeof data.index !== "number" ||
+        block?.type !== "text" ||
+        nonemptyText(block.text) ||
+        sse.claudeOpenBlocks.has(data.index)
+      ) {
+        sse.disqualified = true;
+      } else {
+        sse.claudeOpenBlocks.add(data.index);
+      }
+    } else if (data.type === "content_block_delta") {
+      if (
+        typeof data.index !== "number" ||
+        !sse.claudeOpenBlocks.has(data.index) ||
+        delta?.type !== "text_delta" ||
+        nonemptyText(delta.text)
+      ) {
+        sse.disqualified = true;
+      }
+    } else if (data.type === "content_block_stop") {
+      if (typeof data.index !== "number" || !sse.claudeOpenBlocks.delete(data.index)) {
+        sse.disqualified = true;
+      }
+    }
+    if (data.type === "message_stop") {
+      sse.claudeMessageStop = true;
+      if (!sse.claudeMessageStart || sse.claudeOpenBlocks.size > 0) sse.disqualified = true;
+    }
+    if (data.type === "message" || (Array.isArray(data.content) && data.content.length > 0)) {
+      sse.disqualified = true;
+    }
+  }
   if (data.type === "message_stop" || data.type === "message") {
     state.messageStop = true;
     state.terminalType = "message_stop";
@@ -227,8 +278,19 @@ function isFailedPayload(
 }
 
 function observeOpenAiPayload(state: EmptyTurnExecution, data: Record<string, unknown>) {
-  const choices = data.choices as { finish_reason?: unknown }[] | undefined;
+  const choices = data.choices as
+    { finish_reason?: unknown; delta?: Record<string, unknown> }[] | undefined;
   if (!Array.isArray(choices)) return;
+  if (
+    state.sse &&
+    choices.some(
+      (choice) =>
+        (choice.finish_reason != null && choice.finish_reason !== "stop") ||
+        choice.delta?.refusal != null
+    )
+  ) {
+    state.sse.disqualified = true;
+  }
   if (choices.length > 0 && choices.every((choice) => choice.finish_reason === "stop")) {
     state.normalStop = true;
   }
@@ -247,6 +309,9 @@ function observePayload(state: EmptyTurnExecution, value: unknown) {
   if (state.protocol === "openai-responses") {
     observeStreamedOutput(state, data);
     observeResponsesTerminal(state, data);
+    if (state.sse && typeof data.type === "string" && data.type.startsWith("response.refusal.")) {
+      state.sse.disqualified = true;
+    }
   }
   if (isFailedPayload(state.protocol, data, response)) {
     state.failed = true;
@@ -263,9 +328,25 @@ function observePayload(state: EmptyTurnExecution, value: unknown) {
 
 function observePart(state: EmptyTurnExecution, part: string, isSse: boolean) {
   const json = isSse ? (part.startsWith("data:") ? part.slice(5).trim() : "") : part;
+  if (state.sse) {
+    if (part === "") state.sse.openFrame = false;
+    else if (part.startsWith("data:") || part.startsWith("event:")) state.sse.openFrame = true;
+    if (
+      part.startsWith("event:") &&
+      /^(?:error|response\.(?:failed|incomplete|refusal\.\w+))$/.test(part.slice(6).trim())
+    ) {
+      state.sse.disqualified = true;
+    }
+    if (json === "[DONE]") state.sse.sawDone = true;
+    else if (json && state.sse.sawDone) state.sse.disqualified = true;
+  }
   if (!json || json === "[DONE]") return;
   try {
-    observePayload(state, JSON.parse(json));
+    const payload: unknown = JSON.parse(json);
+    if (state.sse && (!payload || typeof payload !== "object" || Array.isArray(payload))) {
+      state.sse.disqualified = true;
+    }
+    observePayload(state, payload);
   } catch {
     state.unparsedFrames++;
     // An incomplete/unrecognized frame cannot establish a normal stop.
@@ -286,6 +367,7 @@ export function markEmptyTurnExecution(
     return response;
   const protocol = executionProtocol(response, requestUrl);
   if (!protocol) return response;
+  const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
   const state: EmptyTurnExecution = {
     protocol,
     normalStop: false,
@@ -304,13 +386,22 @@ export function markEmptyTurnExecution(
       toolArgumentDeltaEvents: 0,
     },
     nativeStreamComplete: false,
+    sse: isSse
+      ? {
+          openFrame: false,
+          sawDone: false,
+          disqualified: false,
+          claudeMessageStart: false,
+          claudeMessageStop: false,
+          claudeOpenBlocks: new Set(),
+        }
+      : null,
     unparsedFrames: 0,
     oversizedFrames: 0,
     outputTokens: null,
     reasoningTokens: null,
   };
   const decoder = new TextDecoder();
-  const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
   let pending = "";
   function consume(text: string, done = false) {
     // A failed turn stays untrusted, but its later terminal still explains why.
@@ -325,6 +416,7 @@ export function markEmptyTurnExecution(
     }
     if (!isSse && !done) return;
     const parts = isSse ? pending.split(/\r?\n/) : [pending];
+    if (isSse && done && parts.at(-1) === "") parts.pop();
     pending = isSse && !done ? parts.pop() || "" : "";
     for (const part of parts) {
       observePart(state, part, isSse);
@@ -360,6 +452,44 @@ export function hasTrustedEmptyTurn(response: Response): boolean {
     state.normalStop &&
     (state.protocol !== "claude" || (state.messageStop && !state.openedBlock))
   );
+}
+
+/** Native SSE termination, not a verdict inferred from translated bytes or an HTTP error. */
+export function hasCleanEmptyStreamTerminal(response: Response): boolean {
+  const state = executions.get(response);
+  const sse = state?.sse;
+  if (
+    !state ||
+    !sse ||
+    sse.openFrame ||
+    sse.disqualified ||
+    state.failed ||
+    !state.normalStop ||
+    !state.nativeStreamComplete ||
+    state.unparsedFrames > 0 ||
+    isTruncatedStreamResponse(response)
+  )
+    return false;
+
+  switch (state.protocol) {
+    case "claude":
+      return (
+        sse.claudeMessageStop &&
+        sse.claudeOpenBlocks.size === 0 &&
+        (state.terminalStatus === "end_turn" || state.terminalStatus === "stop_sequence")
+      );
+    case "openai-responses":
+      return (
+        state.terminalType === "response.completed" &&
+        state.terminalStatus === "completed" &&
+        state.outputItems.messages === 0 &&
+        state.outputItems.tools === 0 &&
+        state.streamedOutput.items.messages === 0 &&
+        state.streamedOutput.items.tools === 0
+      );
+    case "openai":
+      return sse.sawDone && state.terminalStatus === "stop";
+  }
 }
 
 export function getEmptyTurnDiagnostics(response: Response) {
