@@ -183,6 +183,36 @@ whole-body fallback, not to chat bodies with recognized prompt fields.
 Before rollout, rehearse the upstream database migrations and restore a pre-upgrade
 backup with the prior image. Do not assume an older image can open the upgraded DB.
 
+## v3.8.55-azox.2 — strict inactive Codex pins and terminal safety stops (2026-12-08)
+
+On 2026-12-07, LiteLLM returned HTTP 400 for `cx/gpt-6.2-sol` with the legacy
+OpenAI message `This request was blocked by our safety systems. Reason:
+Potentially unintended activity.`. The OmniRoute logs place those 400s on a
+Codex connection marked inactive. The 9router fork never selects inactive
+connections. This contract is opt-in and does two things:
+
+1. **No credentials for inactive Codex pins** (`src/sse/services/auth.ts`).
+   When `AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE=1`, a Codex `forcedConnectionId`
+   pointing to an inactive row skips the upstream explicit inactive probe. The
+   request then takes the existing missing-pin path and fails as ineligible. It
+   does not use the inactive credentials and does not reroute to another
+   account. Active pins, leases and allowlists do not change. Other providers
+   keep the upstream probe.
+2. **A safety refusal never rotates accounts** (`markAccountUnavailable`).
+   When upstream `PROVIDER_SAFETY_STOPS_TERMINAL` is enabled, a classified
+   provider safety refusal returns `{ shouldFallback: false }` before any check
+   on account state or the Codex write fence. Before this change, a connection
+   already terminal (for example `banned`) took a fallback branch first, so a
+   request-scoped refusal could still move to another account. The refusal now
+   goes back to the client as-is. Identity, headers and accounts are not
+   altered to bypass the block.
+
+Deployment: set `AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE=1` and enable
+`PROVIDER_SAFETY_STOPS_TERMINAL`. A DB feature-flag override takes precedence over
+the env value, so verify the effective value after rollout. Regression coverage:
+`tests/unit/sse-auth-codex-account-pool.test.ts` (`Azox strict Codex mode …`,
+`terminal legacy safety refusal …`).
+
 ## v3.8.54-azox.5 — event-loop stall fixes (2026-12-02)
 
 Production (server 152) and lab zbs2 both logged repeated multi-second event-loop
