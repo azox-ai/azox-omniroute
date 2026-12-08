@@ -500,7 +500,7 @@ export async function runProviderExecutionPipeline(
       authRefreshed ||
       (response.status !== 401 && response.status !== 403) ||
       typeof connection.refreshCredentials !== "function" ||
-      (await shouldSkipCredentialRefresh(target.provider, response))
+      (await shouldSkipCredentialRefresh(target.provider, response, connection.getCredentials()))
     )
       return false;
     if (isPassiveCodex(target.provider)) recordRejectedToken(connection.getCredentials());
