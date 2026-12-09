@@ -3820,7 +3820,7 @@ export async function markAccountUnavailable(
       }
 
       if (status && errorMsg) {
-        console.error(`❌ ${provider} [${status}] (${scope}): ${errorMsg}`);
+        console.error(`❌ ${provider} [${status}] (${scope}) cid=${options?.correlationId ?? "-"}: ${errorMsg}`);
       }
 
       return { shouldFallback: true, cooldownMs: scopeCooldownMs };
@@ -3884,7 +3884,7 @@ export async function markAccountUnavailable(
     });
 
     if (provider && status && errorMsg) {
-      console.error(`❌ ${provider} [${status}]: ${errorMsg}`);
+      console.error(`❌ ${provider} [${status}] cid=${options?.correlationId ?? "-"}: ${errorMsg}`);
     }
 
     return { shouldFallback: true, cooldownMs };

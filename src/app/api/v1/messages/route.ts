@@ -27,6 +27,7 @@ import {
 } from "@/shared/services/bifrost/bifrostRouting.ts";
 import { dispatchToBifrost } from "@/shared/services/bifrost/bifrostClient.ts";
 import { gateBifrostFastPath } from "@/shared/services/bifrost/bifrostFastPathGate.ts";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 
 // Bifrost's Anthropic-compatible endpoint (the Anthropic SDK integration, mounted under
 // /anthropic). The Anthropic-format body of /v1/messages must go here: posting it to the
@@ -228,4 +229,4 @@ async function postHandler(request: any, context: any, preParsedBody: any = null
 // The outer admission wrapper still owns the route-level lease. On a stream deadline,
 // the synthetic SSE body closes, so its response lifecycle releases that lease while
 // handleChat receives the explicit streamSignal and tears provider work down directly.
-export const POST = withChatAdmission(withInjectionGuard(postHandler, { logger: null }));
+export const POST = withLlmTrace("/v1/messages", withChatAdmission(withInjectionGuard(postHandler, { logger: null })));

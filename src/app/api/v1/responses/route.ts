@@ -33,6 +33,7 @@ import {
   isResponsesTransportKeepaliveEnabled,
   RESPONSES_KEEPALIVE_FRAME,
 } from "@omniroute/open-sse/utils/sseHeartbeat";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 
 // NOTE: We do NOT call initTranslators() here — the translator registry is
 // bootstrapped at module level inside open-sse/translator/index.ts when it
@@ -276,4 +277,4 @@ async function postHandler(request: any) {
   }
 }
 
-export const POST = postHandler;
+export const POST = withLlmTrace("/v1/responses", postHandler);

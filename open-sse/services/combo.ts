@@ -219,6 +219,7 @@ export {
   resolveNestedComboTargets,
   validateComboDAG,
 } from "./combo/comboStructure.ts";
+import { getLlmTrace } from "@/shared/utils/llmTraceContext";
 
 // The lock check is `until > now`; waking exactly at `until` can still read locked.
 const PINNED_LOCK_WAIT_SLACK_MS = 50;
@@ -848,7 +849,7 @@ export async function handleComboChat(
   });
   options.log.info(
     "COMBO",
-    `combo trace ${traceInvocationId} terminal=${JSON.stringify(trace?.terminal ?? null)} decisions=${trace?.decisions.length ?? 0}`
+    `combo trace ${traceInvocationId} cid=${getLlmTrace()?.correlationId ?? "-"} terminal=${JSON.stringify(trace?.terminal ?? null)} decisions=${trace?.decisions.length ?? 0}`
   );
   return response;
 }

@@ -290,6 +290,7 @@ import {
   resolveScopedConnectionRestrictions,
 } from "../services/connectionRestrictions.ts";
 import { resolveAntigravityClientEffortRoute } from "../services/antigravityClientEffortRouting.ts";
+import { setLlmTraceCorrelationId, setLlmTraceHandlerStatus } from "@/shared/utils/llmTraceContext";
 
 registerCodexQuotaFetcher();
 registerQuotaTrackersBatch();
@@ -429,6 +430,7 @@ async function handleAdmittedChat(
 ) {
   // Pipeline: Start request telemetry
   const reqId = correlationId || generateRequestId();
+  setLlmTraceCorrelationId(reqId);
   const telemetry = new RequestTelemetry(reqId);
 
   let body;
@@ -1464,6 +1466,7 @@ async function handleAdmittedChat(
         });
       } catch {}
     }
+    setLlmTraceHandlerStatus(response?.status);
     return withModalityBridgeHeader(
       withConversationId(
         withCorrelationId(withSessionHeader(response, sessionId), reqId),
@@ -1544,6 +1547,7 @@ async function handleAdmittedChat(
       ),
   });
   recordTelemetry(telemetry);
+  setLlmTraceHandlerStatus(response?.status);
   return withModalityBridgeHeader(
     withConversationId(
       withCorrelationId(withSessionHeader(response, sessionId), reqId),

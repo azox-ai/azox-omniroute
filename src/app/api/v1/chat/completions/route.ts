@@ -62,6 +62,7 @@ import {
 } from "@/shared/services/bifrost/bifrostRouting";
 import { dispatchToBifrost } from "@/shared/services/bifrost/bifrostClient";
 import { gateBifrostFastPath } from "@/shared/services/bifrost/bifrostFastPathGate";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 
 import { buildInjectionBlockedBody } from "@/lib/guardrails/injectionBlockedResponse";
 
@@ -124,7 +125,7 @@ export async function OPTIONS() {
   return handleCorsOptions();
 }
 
-export async function POST(request) {
+async function postImpl(request) {
   await ensureInitialized();
 
   // Defense-in-depth: the authz proxy (src/proxy.ts) is the primary gate, but
@@ -462,3 +463,5 @@ export async function POST(request) {
     throw error;
   }
 }
+
+export const POST = withLlmTrace("/v1/chat/completions", postImpl);

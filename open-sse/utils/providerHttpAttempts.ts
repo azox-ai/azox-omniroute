@@ -4,6 +4,7 @@ import {
 } from "./providerRequestCaptureContext.ts";
 import { randomUUID } from "node:crypto";
 import type { HttpAttemptRecord, UpstreamHttpSummary } from "./upstreamHttp.ts";
+import { recordProviderAttempt } from "@/shared/utils/llmTraceContext";
 
 export type HttpAttemptMetadata = Pick<
   HttpAttemptRecord,
@@ -154,8 +155,10 @@ export async function observeProviderHttpSend(
   } catch {
     /* logging is best effort */
   }
+  const llmTraceStartedAt = Date.now();
   try {
     const response = await send();
+    recordProviderAttempt({ ...metadata, response, startedAt: llmTraceStartedAt });
     try {
       if (ref && isProviderRequestCaptureActive()) collector?.complete(ref, response);
     } catch {
@@ -163,6 +166,7 @@ export async function observeProviderHttpSend(
     }
     return response;
   } catch (error) {
+    recordProviderAttempt({ ...metadata, error, startedAt: llmTraceStartedAt });
     try {
       if (ref && isProviderRequestCaptureActive()) collector?.complete(ref, null);
     } catch {
