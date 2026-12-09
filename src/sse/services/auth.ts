@@ -22,7 +22,10 @@ import {
 import { isCooldownRetrySkipRefusalsEnabled } from "./cooldownAwareRetry.ts";
 import { isPerAccountCatalogProvider } from "./perAccountCatalogFilter.ts";
 import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
-import { isRequestScopedMisalignmentRefusal } from "@omniroute/open-sse/utils/providerSafety.ts";
+import {
+  classifyProviderSafetyError,
+  isRequestScopedMisalignmentRefusal,
+} from "@omniroute/open-sse/utils/providerSafety.ts";
 import { isMusePolicyRefusal } from "@omniroute/open-sse/services/musePolicyRefusal.ts";
 import { isAntigravityRequestRefusal } from "@omniroute/open-sse/services/antigravity429Guard.ts";
 import { buildAllExpiredCredentials } from "./authExpiredCredentials.ts";
@@ -1200,7 +1203,13 @@ export async function getProviderCredentials(
         ? activeInventoryConnections
         : connections;
     let explicitProbeKind: "probe" | "suppressed" | "skip" = "skip";
-    if (forcedConnectionId && !connections.some((c) => c.id === forcedConnectionId)) {
+    const activeCodexOnly =
+      resolvedId === "codex" && process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE === "1";
+    if (
+      !activeCodexOnly &&
+      forcedConnectionId &&
+      !connections.some((c) => c.id === forcedConnectionId)
+    ) {
       const pinnedRaw = await getCachedProviderConnectionById(forcedConnectionId);
       const candidate = pinnedRaw ? toProviderConnection(pinnedRaw) : null;
       const pinnedRow =
@@ -2821,6 +2830,18 @@ export async function markAccountUnavailable(
     upstreamErrorBody?: unknown;
   } = {}
 ) {
+  // With terminal safety routing enabled, do not let a stale account state or
+  // response fence turn a request-scoped refusal into credential rotation.
+  if (
+    classifyProviderSafetyError({
+      status,
+      code: options.structuredError?.code,
+      type: options.structuredError?.type,
+      message: errorText,
+    })
+  ) {
+    return { shouldFallback: false, cooldownMs: 0 };
+  }
   if (provider === "muse-code" && isMusePolicyRefusal(status, errorText)) {
     return { shouldFallback: true, cooldownMs: 0 };
   }
