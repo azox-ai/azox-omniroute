@@ -36,15 +36,6 @@ export function resetPortalRefreshCircuit(provider: string, connectionId: string
   resetConnectionRefreshCircuit(provider, connectionId);
 }
 
-export function clearPortalHealthState(
-  providerSpecificData: Record<string, unknown>
-): Record<string, unknown> {
-  const next = { ...providerSpecificData };
-  delete next.refreshCircuit;
-  delete next.expiredRetry;
-  return next;
-}
-
 const FORBIDDEN_TOKEN_KEYS = new Set([
   "refreshtoken",
   "refreshtokenexpiresat",

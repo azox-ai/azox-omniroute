@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 
 // Synthetic data is isolated from the worktree and the operator's DATA_DIR.
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-affinity-store-"));
@@ -305,7 +306,8 @@ test("environment selection requires exactly redis and configured Redis", () => 
   assert.equal(warnings.length, 1);
 });
 
-test("async credential selection reuses the shared pin and still enforces local eligibility", async () => {
+test("async credential selection reuses the shared pin and still enforces local eligibility", async (t) => {
+  allowSessionAffinity(t);
   const providers = await import("../../src/lib/db/providers.ts");
   const settings = await import("../../src/lib/db/settings.ts");
   const auth = await import("../../src/sse/services/auth.ts");

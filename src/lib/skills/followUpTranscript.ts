@@ -322,6 +322,57 @@ function resolveClaudeToolUseBlocks(
   }));
 }
 
+function buildResponsesFollowUpBody(
+  { sourceBody, previousResponse, toolCalls, results }: BuildFollowUpTranscriptInput,
+  boundedResults: BoundedToolResult[],
+  matchedIds: Set<string>
+): Record<string, unknown> {
+  // Replay the model's reasoning and function calls, not just the tool outputs.
+  const inputItems = Array.isArray(sourceBody.input)
+    ? sourceBody.input
+    : typeof sourceBody.input === "string"
+      ? [{ role: "user", content: sourceBody.input }]
+      : null;
+  if (!inputItems) throw new Error("buildFollowUpSourceBody requires Responses input");
+  const root =
+    previousResponse.response && typeof previousResponse.response === "object"
+      ? (previousResponse.response as Record<string, unknown>)
+      : previousResponse;
+  const output = Array.isArray(root.output) ? root.output : [];
+  const responseCalls = output.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const call = item as Record<string, unknown>;
+    return call.type === "function_call" && matchedIds.has(String(call.call_id));
+  });
+  for (const call of toolCalls) {
+    if (
+      responseCalls.filter((item) => (item as Record<string, unknown>).call_id === call.id)
+        .length !== 1
+    ) {
+      throw new Error(`buildFollowUpSourceBody requires exactly one Responses call for ${call.id}`);
+    }
+  }
+  const replay = output.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const record = item as Record<string, unknown>;
+    return (
+      record.type === "reasoning" ||
+      (record.type === "function_call" && matchedIds.has(String(record.call_id)))
+    );
+  });
+  const responseResults = boundedResults.map((bounded, index) => ({
+    type: "function_call_output",
+    call_id: results[index].id,
+    output: bounded.text,
+  }));
+  return {
+    ...sourceBody,
+    input: [...inputItems, ...replay, ...responseResults],
+    tool_choice: "auto",
+    stream: false,
+  };
+}
+
 export function buildFollowUpSourceBody(
   input: BuildFollowUpTranscriptInput
 ): Record<string, unknown> {
@@ -370,54 +421,7 @@ export function buildFollowUpSourceBody(
 
   const matchedIds = new Set(results.map((result) => result.id));
   if (sourceFormat === "openai-responses") {
-    // Responses follow-up replays the original `input` plus the model's own reasoning
-    // and function_call items, then appends the tool outputs. Dropping the reasoning
-    // replay would make the follow-up look like a fresh turn to the upstream.
-    const inputItems = Array.isArray(sourceBody.input)
-      ? sourceBody.input
-      : typeof sourceBody.input === "string"
-        ? [{ role: "user", content: sourceBody.input }]
-        : null;
-    if (!inputItems) throw new Error("buildFollowUpSourceBody requires Responses input");
-    const root =
-      previousResponse.response && typeof previousResponse.response === "object"
-        ? (previousResponse.response as Record<string, unknown>)
-        : previousResponse;
-    const output = Array.isArray(root.output) ? root.output : [];
-    const responseCalls = output.filter((item) => {
-      if (!item || typeof item !== "object") return false;
-      const call = item as Record<string, unknown>;
-      return call.type === "function_call" && matchedIds.has(String(call.call_id));
-    });
-    for (const call of toolCalls) {
-      if (
-        responseCalls.filter((item) => (item as Record<string, unknown>).call_id === call.id)
-          .length !== 1
-      ) {
-        throw new Error(
-          `buildFollowUpSourceBody requires exactly one Responses call for ${call.id}`
-        );
-      }
-    }
-    const replay = output.filter((item) => {
-      if (!item || typeof item !== "object") return false;
-      const record = item as Record<string, unknown>;
-      return (
-        record.type === "reasoning" ||
-        (record.type === "function_call" && matchedIds.has(String(record.call_id)))
-      );
-    });
-    const responseResults = boundedResults.map((bounded, index) => ({
-      type: "function_call_output",
-      call_id: results[index].id,
-      output: bounded.text,
-    }));
-    return {
-      ...sourceBody,
-      input: [...inputItems, ...replay, ...responseResults],
-      tool_choice: "auto",
-      stream: false,
-    };
+    return buildResponsesFollowUpBody(input, boundedResults, matchedIds);
   }
   const messages = [...(sourceBody.messages as unknown[])];
 

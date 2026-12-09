@@ -10,6 +10,19 @@ import {
 } from "../../services/errorClassifier.ts";
 import { isPortalManagedConnection } from "@/lib/providers/portalManagedConnection";
 
+function isClaudeOAuthRequestRefusal(
+  provider: string,
+  status: number,
+  bodyText: string | null
+): boolean {
+  return (
+    status === 403 &&
+    bodyText !== null &&
+    isAnthropicOAuthProvider(provider) &&
+    isAnthropicRequestNotAllowed(bodyText)
+  );
+}
+
 /**
  * True when a 401/403 from `provider` cannot be cured by refreshing credentials.
  *
@@ -48,13 +61,7 @@ export async function shouldSkipCredentialRefresh(
   if (provider.toLowerCase() === "muse-code" && isMusePolicyRefusal(response.status, bodyText))
     return true;
   // Claude OAuth 403 "Request not allowed" refuses this request, not the token (REQUEST_REJECTED).
-  if (
-    response.status === 403 &&
-    bodyText !== null &&
-    isAnthropicOAuthProvider(provider) &&
-    isAnthropicRequestNotAllowed(bodyText)
-  )
-    return true;
+  if (isClaudeOAuthRequestRefusal(provider, response.status, bodyText)) return true;
   // Neither model nor account licence entitlements change by rotating the token.
   if (response.status === 403 && getM365FailureScope(provider, response.status, bodyText) !== null)
     return true;
