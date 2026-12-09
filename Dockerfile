@@ -171,6 +171,12 @@ RUN --mount=type=cache,id=s/92ca8a61-c1ba-421f-a389-d48ac7258c2d-npm-cache,targe
 ARG OMNIROUTE_USE_TURBOPACK=0
 ENV OMNIROUTE_USE_TURBOPACK="${OMNIROUTE_USE_TURBOPACK}"
 
+# AZOX: display-only version for the dashboard sidebar, e.g. the git tag
+# `3.8.54-azox.3` (.git is excluded from the build context, so pass it here).
+# package.json `version` stays upstream for update checks and outbound headers.
+ARG OMNIROUTE_DISPLAY_VERSION=""
+ENV OMNIROUTE_DISPLAY_VERSION=$OMNIROUTE_DISPLAY_VERSION
+
 # Next.js basePath is fixed at build time; pass OMNIROUTE_BASE_PATH here when the
 # image should serve under a reverse-proxy subpath without a runtime patch.
 ARG OMNIROUTE_BASE_PATH=""

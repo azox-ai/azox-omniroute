@@ -43,6 +43,57 @@ test.after(() => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
+test("Azox strict Codex mode does not select a recoverable inactive pin", async (t) => {
+  const previous = process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE;
+  process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE;
+    else process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE = previous;
+  });
+  const inactive = await seedCodexConnection({
+    name: "inactive-pin",
+    accessToken: "inactive-pin-access",
+    isActive: false,
+  });
+  const active = await seedCodexConnection({
+    name: "active-pin",
+    accessToken: "active-pin-access",
+  });
+  const inactiveSelection = await auth.getProviderCredentials("codex", null, null, "gpt-5.5", {
+    forcedConnectionId: inactive.id,
+  });
+  assert.equal(inactiveSelection?.connectionId, undefined);
+  const activeSelection = await auth.getProviderCredentials("codex", null, null, "gpt-5.5", {
+    forcedConnectionId: active.id,
+  });
+  assert.equal(activeSelection?.connectionId, active.id);
+});
+
+test("terminal legacy safety refusal does not rotate after an account becomes unavailable", async (t) => {
+  const previous = process.env.PROVIDER_SAFETY_STOPS_TERMINAL;
+  process.env.PROVIDER_SAFETY_STOPS_TERMINAL = "true";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PROVIDER_SAFETY_STOPS_TERMINAL;
+    else process.env.PROVIDER_SAFETY_STOPS_TERMINAL = previous;
+  });
+  const row = await seedCodexConnection({
+    name: "already-unavailable",
+    accessToken: "unavailable-access",
+    isActive: false,
+    testStatus: "banned",
+  });
+  const failure = await auth.markAccountUnavailable(
+    row.id,
+    400,
+    "This request was blocked by our safety systems. Reason: Potentially unintended activity.",
+    "codex",
+    "gpt-5.5",
+    null,
+    { structuredError: { type: "invalid_request_error" } }
+  );
+  assert.deepEqual(failure, { shouldFallback: false, cooldownMs: 0 });
+});
+
 test("paid credits wait for sibling subscription quota and still fall back on credit exhaustion", async () => {
   const quotaCache = await import("../../src/domain/quotaCache.ts");
   const { registerQuotaFetcher } = await import("../../open-sse/services/quotaPreflight.ts");

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 import { seedDataDirFromTemplate } from "../_setup/dbTemplate.ts";
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-sse-auth-"));
@@ -141,7 +142,8 @@ test("getProviderCredentials reports rate limiting when only inactive suppressed
   assert.match(String(result.retryAfterHuman), /reset after/i);
 });
 
-test("codex session account affinity is opt-in and honors TTL", async () => {
+test("codex session account affinity is opt-in and honors TTL", async (t) => {
+  allowSessionAffinity(t);
   const affinityDb = await import("../../src/lib/db/sessionAccountAffinity.ts");
   await settingsDb.updateSettings({ fallbackStrategy: "least-used" });
   await seedConnection("codex", { name: "codex-affinity-a", priority: 1 });
@@ -576,7 +578,8 @@ test("getProviderCredentialsWithQuotaPreflight: explicit quotaPreflightEnabled:f
   await settingsDb.updateSettings({ resilienceSettings: {} });
 });
 
-test("getProviderCredentials keeps separate codex affinity per session", async () => {
+test("getProviderCredentials keeps separate codex affinity per session", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({
     fallbackStrategy: "round-robin",
     stickyRoundRobinLimit: 10,
@@ -649,7 +652,8 @@ test("concurrent OAuth selections reserve different available accounts atomicall
   sessionB.releaseOAuthSession?.();
 });
 
-test("getProviderCredentials rebinds codex session when affinity connection is excluded", async () => {
+test("getProviderCredentials rebinds codex session when affinity connection is excluded", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({
     fallbackStrategy: "round-robin",
     stickyRoundRobinLimit: 10,
