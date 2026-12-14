@@ -32,6 +32,8 @@ export type LlmTrace = {
   handlerStatus: number | null;
   truncated: boolean;
   attempts: LlmTraceAttempt[];
+  /** Lần thử "skipped" đã ghi (provider|model|reason): hàm dựng response có thể được gọi nhiều lần. */
+  skipKeys?: Set<string>;
 };
 
 type HeaderBag = { get?: (name: string) => string | null | undefined } | null | undefined;
@@ -113,6 +115,15 @@ export function recordProviderAttempt(input: {
     const trace = getLlmTrace();
     if (!trace) return;
     const dispatchState = input.dispatchState === "skipped" ? "skipped" : "dispatched";
+    if (dispatchState === "skipped") {
+      // "skipped" được ghi từ hàm dựng response (unavailableResponse / modelCooldownResponse), mà các hàm này
+      // cũng dựng câu trả lời CUỐI sau khi đã gọi vendor thật (combo hết target). Khi đó không phải lần thử bị bỏ qua.
+      if (trace.attempts.some((a) => a.dispatch_state === "dispatched")) return;
+      const key = `${input.provider ?? ""}|${input.model ?? ""}|${input.reason ?? ""}`;
+      trace.skipKeys ??= new Set();
+      if (trace.skipKeys.has(key)) return;
+      trace.skipKeys.add(key);
+    }
     const status = input.response ? input.response.status : (input.status ?? null);
     let upstreamRequestId: string | null = null;
     if (input.response && dispatchState === "dispatched") {
