@@ -372,9 +372,14 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     if (summarized) return;
     summarized = true;
     const status = trace.handlerStatus ?? response.status;
-    emitSummary(trace, response.status, false, trace.truncated
-      ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
-      : classifyByStatus(status, trace.attempts));
+    const ok = status >= 200 && status < 300;
+    emitSummary(trace, response.status, false,
+      // Client bỏ đi khi đang chờ (vd. LiteLLM hết timeout): lỗi trả về là hệ quả của việc hủy, không phải của upstream.
+      !ok && isAbort(signal)
+        ? CLIENT_DISCONNECTED
+        : trace.truncated
+          ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
+          : classifyByStatus(status, trace.attempts));
   };
   try {
     if (!response || typeof response.status !== "number") return response;
@@ -448,7 +453,14 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         }
       },
       cancel(reason) {
-        finish(CLIENT_DISCONNECTED);
+        // Client đóng sau khi stream đã có sự kiện kết thúc hợp lệ (vd. ngay sau [DONE]): request đã hoàn tất.
+        const { sawTerminal, errorEvent } = scanner.state;
+        const handlerStatus = trace.handlerStatus ?? response.status;
+        finish(
+          sawTerminal && !errorEvent && !trace.truncated && handlerStatus < 400
+            ? { outcome: "success", termination_reason: "completed", observed_direction: null, error_status_from_upstream: null }
+            : CLIENT_DISCONNECTED
+        );
         return (lockedReader ? lockedReader.cancel(reason) : body.cancel(reason)).catch(() => {});
       },
     });
