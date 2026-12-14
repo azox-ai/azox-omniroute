@@ -94,6 +94,7 @@ import { injectSystemPromptPostTranslation } from "../../services/systemPrompt.t
 import type { ToolDisclosureConfig } from "../../utils/toolDisclosure.ts";
 import type { ModelServiceTierSelection } from "../../utils/modelServiceTier.ts";
 import { readComboDispatchFlags } from "../../services/combo/reasoningCheckpoint.ts";
+import { observeExecutorDispatch } from "@/shared/utils/llmTraceContext";
 
 export type ChatCoreExecutorResult = {
   upstreamHttpSelection?: HttpAttemptSelection | null;
@@ -468,7 +469,9 @@ export async function executeProviderRequest(
                   execute: (signal) =>
                     runWithCapture(providerRequestCapture, () => {
                       noteUpstreamDispatch();
-                      return executor.execute({
+                      return observeExecutorDispatch(
+                        { provider, model: modelToCall, connectionId: attemptConnectionId ?? null },
+                        () => executor.execute({
                         model: modelToCall,
                         body: bodyToSend,
                         stream: upstreamStream,
@@ -490,7 +493,8 @@ export async function executeProviderRequest(
                         nonReplayableRequest,
                         contextEditing: { enabled: contextEditingEnabled },
                         correlationId,
-                      });
+                      })
+                      );
                     }),
                 });
               },
@@ -692,7 +696,9 @@ export async function executeProviderRequest(
                     execute: (signal) =>
                       runWithCapture(providerRequestCapture, () => {
                         noteUpstreamDispatch();
-                        return executor.execute({
+                        return observeExecutorDispatch(
+                          { provider, model: modelToCall, connectionId: attemptConnectionId ?? null },
+                          () => executor.execute({
                           model: modelToCall,
                           body,
                           stream: upstreamStream,
@@ -708,7 +714,8 @@ export async function executeProviderRequest(
                           nonReplayableRequest,
                           contextEditing: { enabled: contextEditingEnabled },
                           correlationId,
-                        });
+                        })
+                        );
                       }),
                   });
                   const retryRes = normalizeExecutorResult(retryRaw);

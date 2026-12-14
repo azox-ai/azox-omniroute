@@ -121,6 +121,12 @@ function traceStore(): AsyncLocalStorage<LlmTrace> {
   return getProcessStore("llmTrace.store", () => new AsyncLocalStorage<LlmTrace>());
 }
 
+type DispatchScope = { recorded: boolean };
+
+function dispatchScopeStore(): AsyncLocalStorage<DispatchScope> {
+  return getProcessStore("llmTrace.dispatchScope", () => new AsyncLocalStorage<DispatchScope>());
+}
+
 function bounded(value: unknown): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const text = String(value).replace(/[\r\n]/g, "").trim();
@@ -208,6 +214,10 @@ export function recordProviderAttempt(input: {
       upstream_request_id: upstreamRequestId,
     };
     if (trace.attempts.length < 200) trace.attempts.push(attempt);
+    if (dispatchState === "dispatched") {
+      const scope = dispatchScopeStore().getStore();
+      if (scope) scope.recorded = true;
+    }
     // Cờ truncated do stream của lần thử trước đặt (lúc flush). Lần gọi vendor mới (retry / target combo khác)
     // sinh stream mới: chỉ stream sau cùng mới là cái client nhận, nên xóa cờ cũ.
     if (dispatchState === "dispatched") trace.truncated = false;
@@ -234,6 +244,44 @@ export function recordProviderAttempt(input: {
   } catch {
     /* logging is best effort */
   }
+}
+
+/**
+ * Bọc một lần gọi executor.execute(). Executor dùng HTTP chung (observeProviderHttpSend) tự ghi router_attempt;
+ * executor tự gọi HTTP riêng (cursor, kiro, bedrock, web…) thì không. Nếu trong lần gọi này chưa có router_attempt
+ * nào được ghi, ghi 1 lần thử từ kết quả / lỗi của executor. Phạm vi theo AsyncLocalStorage riêng cho từng lần gọi,
+ * nên các lần gọi song song trong cùng request không lẫn nhau và không đếm trùng. Kết quả / lỗi đi qua nguyên vẹn.
+ */
+export async function observeExecutorDispatch<T>(
+  meta: { provider?: string | null; model?: string | null; connectionId?: string | null },
+  execute: () => Promise<T> | T
+): Promise<T> {
+  if (!getLlmTrace()) return await execute();
+  const scope: DispatchScope = { recorded: false };
+  const startedAt = Date.now();
+  let result: T;
+  try {
+    result = await dispatchScopeStore().run(scope, execute);
+  } catch (error) {
+    if (!scope.recorded) recordProviderAttempt({ ...meta, error, startedAt });
+    throw error;
+  }
+  if (!scope.recorded) {
+    try {
+      const r = result as unknown as { response?: unknown; status?: unknown } | null;
+      const response =
+        result instanceof Response ? result : r && r.response instanceof Response ? r.response : null;
+      recordProviderAttempt({
+        ...meta,
+        response,
+        status: response ? undefined : typeof r?.status === "number" ? r.status : null,
+        startedAt,
+      });
+    } catch {
+      /* logging is best effort */
+    }
+  }
+  return result;
 }
 
 function classifyByStatus(status: number, attempts: LlmTraceAttempt[]): Termination {

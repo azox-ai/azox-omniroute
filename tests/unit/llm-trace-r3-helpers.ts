@@ -5,8 +5,11 @@ import { withLlmTrace, recordProviderAttempt } from "../../src/shared/utils/llmT
 export function captureStdout() {
   const lines: Record<string, unknown>[] = [];
   const original = process.stdout.write.bind(process.stdout);
-  (process.stdout as unknown as { write: (chunk: unknown) => boolean }).write = (chunk: unknown) => {
-    for (const line of String(chunk).split("\n")) {
+  // Chỉ giữ dòng log llm_gateway.*; mọi thứ khác (kể cả kết quả test mà runner đọc từ stdout) đi tiếp bình thường.
+  (process.stdout as unknown as { write: (...args: unknown[]) => boolean }).write = (chunk: unknown, ...rest: unknown[]) => {
+    const text = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : "";
+    if (!text.includes('"event":"llm_gateway.')) return (original as (...a: unknown[]) => boolean)(chunk, ...rest);
+    for (const line of text.split("\n")) {
       if (!line.startsWith("{")) continue;
       try { lines.push(JSON.parse(line)); } catch { /* not ours */ }
     }
