@@ -47,9 +47,75 @@ type Termination = {
 
 const MAX_FIELD = 256;
 const UPSTREAM_ID_HEADERS = ["x-request-id", "request-id", "x-amzn-requestid", "cf-ray"];
-const STREAM_TERMINAL =
-  /data:\s*\[DONE\]|"finish_reason"\s*:\s*"[A-Za-z_]+"|response\.completed|response\.incomplete|"message_stop"|"stop_reason"\s*:\s*"[A-Za-z_]+"/;
-const STREAM_ERROR = /data:\s*\{\s*"error"\s*:\s*\{[^}]*?"message"\s*:\s*"([^"]{0,200})/;
+// Nhận diện kết thúc / lỗi của SSE theo từng DÒNG (neo đầu dòng), không quét chuỗi tùy ý:
+// văn bản của model nằm trong JSON (đã escape) nên không bao giờ thành một dòng "data: [DONE]" hay "event: ...".
+const SSE_TERMINAL_EVENTS = new Set(["response.completed", "response.incomplete", "message_stop"]);
+const SSE_ERROR_EVENTS = new Set(["error", "response.failed"]);
+const SSE_FINISH = /"(?:finish_reason|stop_reason)"\s*:\s*"[A-Za-z_]+"/;
+const SSE_TYPE = /"type"\s*:\s*"([A-Za-z_.]+)"/;
+const SSE_LINE_HEAD = 4096; // dòng quá dài (nội dung lớn): chỉ giữ đầu + đuôi để phân loại
+const SSE_LINE_TAIL = 1024;
+
+function sseErrorMessage(payload: string): string {
+  try {
+    if (payload.length > 65536) return "error";
+    const obj = JSON.parse(payload) as Record<string, any>;
+    const err = obj?.error ?? obj?.response?.error;
+    const msg = err?.message ?? (typeof err === "string" ? err : null);
+    return typeof msg === "string" && msg ? msg.slice(0, 200) : "error";
+  } catch {
+    return "error";
+  }
+}
+
+/** Quét SSE theo dòng, giữ phần dòng dở dang giữa các chunk. Đã thấy lỗi thì dừng quét. */
+export function createSseOutcomeScanner() {
+  let partial = "";
+  const state = { sawTerminal: false, errorEvent: null as string | null };
+  const onLine = (raw: string) => {
+    if (state.errorEvent) return;
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("event:")) {
+      const name = line.slice(6).trim();
+      if (SSE_ERROR_EVENTS.has(name)) state.errorEvent = name;
+      else if (SSE_TERMINAL_EVENTS.has(name)) state.sawTerminal = true;
+      return;
+    }
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") {
+      state.sawTerminal = true;
+      return;
+    }
+    if (!payload.startsWith("{")) return;
+    if (/^\{\s*"error"\s*:/.test(payload)) {
+      state.errorEvent = sseErrorMessage(payload);
+      return;
+    }
+    const type = SSE_TYPE.exec(payload.slice(0, 256))?.[1];
+    if (type && SSE_ERROR_EVENTS.has(type)) {
+      state.errorEvent = sseErrorMessage(payload);
+      return;
+    }
+    if (state.sawTerminal) return;
+    if ((type && SSE_TERMINAL_EVENTS.has(type)) || SSE_FINISH.test(payload)) state.sawTerminal = true;
+  };
+  return {
+    state,
+    push(text: string) {
+      if (state.errorEvent) return;
+      const parts = (partial + text).split("\n");
+      partial = parts.pop() ?? "";
+      if (partial.length > SSE_LINE_HEAD + SSE_LINE_TAIL * 2)
+        partial = partial.slice(0, SSE_LINE_HEAD) + partial.slice(-SSE_LINE_TAIL);
+      for (const line of parts) onLine(line);
+    },
+    end() {
+      if (partial) onLine(partial);
+      partial = "";
+    },
+  };
+}
 
 function traceStore(): AsyncLocalStorage<LlmTrace> {
   return getProcessStore("llmTrace.store", () => new AsyncLocalStorage<LlmTrace>());
@@ -245,9 +311,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     }
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    let tail = "";
-    let sawTerminal = false;
-    let errorEvent: string | null = null;
+    const scanner = createSseOutcomeScanner();
     let done = false;
     const finish = (termination: Termination) => {
       if (done) return;
@@ -259,6 +323,12 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         try {
           const { value, done: end } = await reader.read();
           if (end) {
+            try {
+              scanner.end();
+            } catch {
+              /* chỉ để quan sát */
+            }
+            const { sawTerminal, errorEvent } = scanner.state;
             const handlerStatus = trace.handlerStatus ?? response.status;
             // Client bỏ đi: tín hiệu hủy có thể đóng stream bên trong trước khi cancel() của lớp bọc chạy.
             finish(
@@ -278,12 +348,9 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
             controller.close();
             return;
           }
-          if (value && !errorEvent) {
+          if (value && !scanner.state.errorEvent) {
             try {
-              tail = (tail + decoder.decode(value, { stream: true })).slice(-4096);
-              if (STREAM_TERMINAL.test(tail)) sawTerminal = true;
-              const m = tail.match(STREAM_ERROR);
-              if (m) errorEvent = m[1] || "error";
+              scanner.push(decoder.decode(value, { stream: true }));
             } catch {
               /* chỉ để quan sát */
             }
