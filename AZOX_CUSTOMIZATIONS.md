@@ -183,6 +183,57 @@ whole-body fallback, not to chat bodies with recognized prompt fields.
 Before rollout, rehearse the upstream database migrations and restore a pre-upgrade
 backup with the prior image. Do not assume an older image can open the upgraded DB.
 
+## v3.8.55-azox.3 — Codex HTTP recovery parity with 9router (2026-12-14)
+
+Traffic could not switch from azox-9router to OmniRoute for Codex because
+OmniRoute surfaced two upstream failures that 9router recovers from: a 400
+`invalid_encrypted_content` on replayed reasoning items, and an overload error
+delivered inside an HTTP 200 SSE stream. This release ports the 9router
+behavior for both (PR #29, tag `v3.8.55-azox.3` = `6548c7ee`):
+
+1. **Reasoning replay rejection: strip and retry once on the same account**
+   (`open-sse/executors/codex/reasoningReplayRejection.ts`,
+   `open-sse/executors/codex.ts`, `open-sse/executors/base.ts`). Only an HTTP 400
+   body is inspected, bounded to 16 KiB and 2 s. When it matches the
+   undecryptable-reasoning rejection, the executor clones the input, drops
+   `reasoning` items and strips `encrypted_content` /
+   `reasoning_encrypted_content`, then resends once using the exact prepared
+   request (same URL, headers and serialized body apart from the stripped
+   items). If the retry is rejected again, or the request cannot be replayed,
+   the client gets a stable 400 with `code: "invalid_encrypted_content"`. The
+   account is not rotated.
+2. **SSE overload inside HTTP 200** (`open-sse/executors/codex.ts`
+   `peekCodexSseTransientError`, `open-sse/executors/codex/ssePeekFailure.ts`,
+   `open-sse/executors/codex/ssePeekProgress.ts`). Before the nonstandard-event
+   filter, the raw stream is peeked up to 256 KiB / 16 output-free bootstrap
+   frames, and the peeked bytes are preserved for the client. It counts as overload
+   when the stream carries `server_is_overloaded`, `service_unavailable_error`,
+   "currently overloaded" or the known fake-overload output text.
+   - Single-account pool (`availableAccountCount <= 1`, computed in
+     `src/sse/services/auth.ts` and passed through
+     `open-sse/executors/base/validationDispatch.ts`) with an exact replay: retry
+     up to 3 times with an abortable 2000 ms backoff.
+   - Otherwise, or after the retries: return a synthetic HTTP 503 with
+     `code: "service_unavailable"` and `type: "upstream_response_error"`, so
+     combo/account fallback moves on.
+   - `model_at_capacity` goes straight to the 503 fallback path without retry.
+   - `skipUpstreamRetry` and `nonReplayableRequest` always block the replay.
+
+Upgrade notes: keep the bounded peek ahead of `filterNonstandardCodexSse`, keep
+the replay byte-exact, and keep the pool-size guard; retrying on a multi-account
+pool hides a fallback that 9router would take.
+
+Deployment: zbs0 runs image `llm-gateway/omniroute:3.8.55-azox.3-6548c7ee`. After
+traffic moved, Codex requests from LiteLLM (`omnirouter-*` deployments →
+`http://omniroute:20129`) returned 200 with no Codex non-2xx in OmniRoute.
+The two recovery branches were not triggered live during that window; unit
+tests cover them. Rollback keeps the prior image. Before rolling back, rehearse
+the DB restore with the data volume owned by `1000:1000`.
+
+Regression coverage: `tests/unit/codex-reasoning-replay-retry.test.ts`,
+`tests/unit/codex-sse-overload-9router-parity.test.ts`,
+`tests/unit/sse-auth-codex-account-pool.test.ts`.
+
 ## v3.8.55-azox.2 — strict inactive Codex pins and terminal safety stops (2026-12-08)
 
 On 2026-12-07, LiteLLM returned HTTP 400 for `cx/gpt-6.2-sol` with the legacy
