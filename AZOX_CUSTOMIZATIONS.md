@@ -183,6 +183,29 @@ whole-body fallback, not to chat bodies with recognized prompt fields.
 Before rollout, rehearse the upstream database migrations and restore a pre-upgrade
 backup with the prior image. Do not assume an older image can open the upgraded DB.
 
+## v3.8.55-azox.4 — Codex SSE with an empty content-type (2026-12-14)
+
+On 2026-12-14 around 11:00 UTC, route `omnirouter-code--high` (one target,
+`cx/gpt-6.2-sol`) returned 502 `Provider returned empty content` after three
+attempts on one account. Each attempt was HTTP 200 with 4 output tokens. The
+native empty-turn observer recorded `eventCount: 0`, `unparsedFrames: 1` and
+no terminal, so the clean-empty-terminal contract (PR #26) could not apply.
+
+Cause: chatgpt.com can answer a streaming request with SSE bytes and an empty
+`content-type`. `handleCodexHttpResponse` already peeks that body as SSE
+(`assumeSse`, #7536) but forwarded the empty header. The observer then parsed
+the whole stream as one JSON document. 9router treats an empty Codex
+content-type as SSE (`open-sse/executors/codex.js`).
+
+Fix (`open-sse/executors/codex.ts`): a peeked streaming reply with no
+`content-type` is labelled `text/event-stream`. Non-streaming replies and an
+explicit `application/json` are unchanged. The PR #26 gate is unchanged: a
+malformed or truncated stream still does not become a successful empty 200. A
+genuinely empty `response.completed` now reaches the existing final-empty
+policy instead of a 502.
+
+Regression coverage: `tests/unit/codex-empty-content-type-sse-observer.test.ts`.
+
 ## v3.8.55-azox.3 — Codex HTTP recovery parity with 9router (2026-12-14)
 
 Traffic could not switch from azox-9router to OmniRoute for Codex because
