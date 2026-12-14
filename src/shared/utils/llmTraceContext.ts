@@ -142,6 +142,9 @@ export function recordProviderAttempt(input: {
       upstream_request_id: upstreamRequestId,
     };
     if (trace.attempts.length < 200) trace.attempts.push(attempt);
+    // Cờ truncated do stream của lần thử trước đặt (lúc flush). Lần gọi vendor mới (retry / target combo khác)
+    // sinh stream mới: chỉ stream sau cùng mới là cái client nhận, nên xóa cờ cũ.
+    if (dispatchState === "dispatched") trace.truncated = false;
     emit({
       event: "llm_gateway.router_attempt",
       router: "omniroute",
