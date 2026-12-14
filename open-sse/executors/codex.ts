@@ -831,10 +831,15 @@ async function handleCodexHttpResponse(
       result = errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Upstream Codex SSE body read timed out");
     } else if (peek.replacementBody) {
       // Only touch streams identified as SSE by the peek (wreq-js #7536).
+      // A streaming reply with an empty content-type was peeked as SSE, so label
+      // it: downstream observers otherwise parse the whole stream as one JSON
+      // body and never see its terminal event.
+      const headers = new Headers(response.headers);
+      if (!headers.get("content-type")) headers.set("content-type", "text/event-stream");
       result = new Response(peek.replacementBody, {
         status: response.status,
         statusText: response.statusText,
-        headers: response.headers,
+        headers,
       });
       if (codexDropNonstandardEvents()) result = filterNonstandardCodexSse(result, assumeSse);
       if (result.headers.get("content-type")?.includes("text/event-stream")) {
