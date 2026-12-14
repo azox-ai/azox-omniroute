@@ -297,19 +297,35 @@ function isAbort(signal: AbortSignal | null | undefined, error?: unknown): boole
   }
 }
 
+// Status không được có body: không bọc (new Response(body, {status}) sẽ ném lỗi).
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+
 function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSignal | null): Response {
+  let summarized = false;
+  const summarizeNonStream = () => {
+    if (summarized) return;
+    summarized = true;
+    const status = trace.handlerStatus ?? response.status;
+    emitSummary(trace, response.status, false, trace.truncated
+      ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
+      : classifyByStatus(status, trace.attempts));
+  };
   try {
     if (!response || typeof response.status !== "number") return response;
     const contentType = response.headers?.get?.("content-type") || "";
     const body = response.body;
-    if (!contentType.includes("text/event-stream") || !body || typeof body.getReader !== "function") {
-      const status = trace.handlerStatus ?? response.status;
-      emitSummary(trace, response.status, false, trace.truncated
-        ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
-        : classifyByStatus(status, trace.attempts));
+    if (
+      !contentType.includes("text/event-stream") ||
+      !body ||
+      typeof body.getReader !== "function" ||
+      NULL_BODY_STATUSES.has(response.status)
+    ) {
+      summarizeNonStream();
       return response;
     }
-    const reader = body.getReader();
+    // Chỉ lấy reader khi client bắt đầu đọc: nếu dựng Response mới thất bại, body gốc vẫn chưa bị khóa.
+    let lockedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const getReader = () => (lockedReader ??= body.getReader());
     const decoder = new TextDecoder();
     const scanner = createSseOutcomeScanner();
     let done = false;
@@ -321,7 +337,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     const wrapped = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
-          const { value, done: end } = await reader.read();
+          const { value, done: end } = await getReader().read();
           if (end) {
             try {
               scanner.end();
@@ -367,11 +383,18 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
       },
       cancel(reason) {
         finish(CLIENT_DISCONNECTED);
-        return reader.cancel(reason).catch(() => {});
+        return (lockedReader ? lockedReader.cancel(reason) : body.cancel(reason)).catch(() => {});
       },
     });
+    summarized = true; // dòng tóm tắt sẽ do stream ghi khi kết thúc
     return new Response(wrapped, { status: response.status, statusText: response.statusText, headers: response.headers });
   } catch {
+    try {
+      summarized = false;
+      summarizeNonStream();
+    } catch {
+      /* logging is best effort */
+    }
     return response;
   }
 }
