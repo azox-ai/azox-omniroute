@@ -206,6 +206,29 @@ policy instead of a 502.
 
 Regression coverage: `tests/unit/codex-empty-content-type-sse-observer.test.ts`.
 
+Deployment (2026-12-14): PR #31, merge `2ee96a3d`, tag `v3.8.55-azox.4`. zbs0
+runs image `llm-gateway/omniroute:3.8.55-azox.4-2ee96a3d`, built from the tag
+archive. The rollout recreated only the `omniroute` service of Compose project
+`llm-gateway` at 12:10:01 UTC; it kept the Compose inputs and changed neither
+routes nor Codex accounts. Before the switch, the SQLite DB was backed up under
+`/srv/llm-gateway/backups/omniroute-pre-azox.4-2ee96a3d-20261214T120141Z`. Both
+the `.4` canary and a rollback to `.3` ran offline on copies of that data with
+the volume owned by `1000:1000`: both healthy, and `integrity_check` returned
+`ok`. Rollback image: `llm-gateway/omniroute:3.8.55-azox.3-6548c7ee`.
+
+Post-deploy check at 12:28:50 UTC (about 19 minutes): container healthy, 0
+restarts, not OOM-killed. Every logged request returned 200: 24 Codex, 19
+Claude, 1 OpenAI. No log line contained `Provider returned empty content`.
+That window does not prove the empty-content-type stream appeared again live;
+the regression test covers it.
+
+Before this deploy, between 11:50 and 11:56 UTC, `.3` logged 11 upstream Codex
+attempts that returned 400 on one connection (combo `omnirouter-mix--high`). In
+10 of the 11 cases, the next client-level Codex request returned 200. The
+remaining one was followed by a client 502, `wreq-js response body failed`, a
+different error from the empty-content failure fixed here. The logs do not
+record the cause of the 400s. No upstream-attempt 400 appeared after the deploy.
+
 ## v3.8.55-azox.3 — Codex HTTP recovery parity with 9router (2026-12-14)
 
 Traffic could not switch from azox-9router to OmniRoute for Codex because
@@ -246,7 +269,8 @@ Upgrade notes: keep the bounded peek ahead of `filterNonstandardCodexSse`, keep
 the replay byte-exact, and keep the pool-size guard; retrying on a multi-account
 pool hides a fallback that 9router would take.
 
-Deployment: zbs0 runs image `llm-gateway/omniroute:3.8.55-azox.3-6548c7ee`. After
+Deployment: zbs0 ran image `llm-gateway/omniroute:3.8.55-azox.3-6548c7ee` until
+`.4` replaced it; that image is kept for rollback. After
 traffic moved, Codex requests from LiteLLM (`omnirouter-*` deployments →
 `http://omniroute:20129`) returned 200 with no Codex non-2xx in OmniRoute.
 The two recovery branches were not triggered live during that window; unit
