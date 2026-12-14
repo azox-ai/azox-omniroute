@@ -368,6 +368,7 @@ const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
 function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSignal | null): Response {
   let summarized = false;
+  let dead = false; // dựng Response bọc thất bại: lớp bọc bị bỏ, không được đọc body gốc hay ghi tóm tắt
   const summarizeNonStream = () => {
     if (summarized) return;
     summarized = true;
@@ -401,12 +402,13 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     const scanner = createSseOutcomeScanner();
     let done = false;
     const finish = (termination: Termination) => {
-      if (done) return;
+      if (done || dead) return;
       done = true;
       emitSummary(trace, response.status, true, termination);
     };
     const wrapped = new ReadableStream<Uint8Array>({
       async pull(controller) {
+        if (dead) return;
         try {
           const { value, done: end } = await getReader().read();
           if (end) {
@@ -453,6 +455,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         }
       },
       cancel(reason) {
+        if (dead) return;
         // Client đóng sau khi stream đã có sự kiện kết thúc hợp lệ (vd. ngay sau [DONE]): request đã hoàn tất.
         const { sawTerminal, errorEvent } = scanner.state;
         const handlerStatus = trace.handlerStatus ?? response.status;
@@ -463,10 +466,11 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         );
         return (lockedReader ? lockedReader.cancel(reason) : body.cancel(reason)).catch(() => {});
       },
-    });
+    }, { highWaterMark: 0 }); // không kéo trước: chỉ đọc body gốc khi client đọc
     summarized = true; // dòng tóm tắt sẽ do stream ghi khi kết thúc
     return new Response(wrapped, { status: response.status, statusText: response.statusText, headers: response.headers });
   } catch {
+    dead = true;
     try {
       summarized = false;
       summarizeNonStream();
