@@ -90,7 +90,7 @@ export function createSseOutcomeScanner() {
       return;
     }
     if (!payload.startsWith("{")) return;
-    if (/^\{\s*"error"\s*:/.test(payload)) {
+    if (/^\{\s*"error"\s*:\s*[{"]/.test(payload)) { // "error": null / false không phải sự kiện lỗi
       state.errorEvent = sseErrorMessage(payload);
       return;
     }
