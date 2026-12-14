@@ -913,6 +913,7 @@ async function materializeConnection(
     requestedModel?: string | null;
     selectedByApiKeyPreference?: boolean;
     preferredFallbackAvailable?: boolean;
+    availableAccountCount?: number;
   } = {}
 ) {
   const providerSpecificData = await hydrateConnectionProviderSpecificData(connection);
@@ -2395,6 +2396,7 @@ export async function getProviderCredentials(
           selectNextLeaseCandidate,
           selectedByApiKeyPreference,
           preferredFallbackAvailable,
+          availableAccountCount: leasePolicy.connections.length,
           ...probeStamp,
         });
       }
@@ -2446,6 +2448,8 @@ export async function getProviderCredentials(
       requestedModel,
       selectedByApiKeyPreference,
       preferredFallbackAvailable,
+      // Remaining eligible pool for this attempt: Codex retries overload on one account only.
+      availableAccountCount: leasePolicy.connections.length,
     });
   } finally {
     selectionLock?.release();

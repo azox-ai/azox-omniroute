@@ -19,6 +19,8 @@ export interface ProviderCredentials {
   connectionId: string;
   /** Optional per-account concurrency cap */
   maxConcurrent?: number | null;
+  /** Eligible account pool at selection time; absent when the pool is unknown. */
+  availableAccountCount?: number | null;
   /**
    * Optional per-model concurrency ceilings for this connection, keyed by
    * the exact model string passed to the executor after routing resolution

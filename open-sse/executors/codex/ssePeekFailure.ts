@@ -1,4 +1,4 @@
-import { completeCodexSseEvents } from "./ssePeekProgress.ts";
+import { decodeCodexSseFrame } from "./ssePeekProgress.ts";
 import { CODEX_SSE_MODEL_UNAVAILABLE_PATTERNS } from "./sseModelUnavailable.ts";
 import {
   CODEX_OVERLOADED_OUTPUT_MATCH,
@@ -8,13 +8,30 @@ import {
 type JsonRecord = Record<string, unknown>;
 const record = (value: unknown): JsonRecord =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
-const capacityCodes = new Set(["server_is_overloaded", "service_unavailable_error"]);
-const genericCodes = new Set(["", "error", "server_error", "upstream_error", "api_error"]);
+// rate_limit_* deliberately stays an in-stream verdict (unchanged OmniRoute behavior):
+// mapping it to a synthetic status would change account cooldown semantics.
+const overloadCodes = new Set(["server_is_overloaded", "service_unavailable_error"]);
+const modelCapacityCode = "model_at_capacity";
+const genericCodes = new Set([
+  "",
+  "error",
+  "response.failed",
+  "server_error",
+  "upstream_error",
+  "api_error",
+]);
 const capacityMessage = "selected model is at capacity";
 const overloadText = CODEX_OVERLOADED_OUTPUT_MESSAGE.toLowerCase();
+const MAX_BOOTSTRAP_FRAMES = 16;
 
 type Decision =
-  | { kind: "failure"; matched: string; message: string; modelUnavailable?: boolean }
+  | {
+      kind: "failure";
+      matched: string;
+      message: string;
+      modelUnavailable?: boolean;
+      retryable?: boolean;
+    }
   | { kind: "handoff" };
 
 const lowerString = (value: unknown): string =>
@@ -26,6 +43,7 @@ const overloadFailure = (): Decision => ({
   kind: "failure",
   matched: CODEX_OVERLOADED_OUTPUT_MATCH,
   message: CODEX_OVERLOADED_OUTPUT_MESSAGE,
+  retryable: true,
 });
 const HANDOFF: Decision = { kind: "handoff" };
 
@@ -55,14 +73,25 @@ function failureStatus(error: JsonRecord, response: JsonRecord, event: JsonRecor
   );
 }
 
-function capacityMatch(code: string, errorType: string, message: string): string | null {
-  if (capacityCodes.has(code)) return code;
-  if (capacityCodes.has(errorType)) return errorType;
+/** Startup overload may be retried on the same account; model capacity goes straight to fallback. */
+function capacityMatch(
+  code: string,
+  errorType: string,
+  message: string
+): { matched: string; retryable: boolean } | null {
+  if (overloadCodes.has(code)) return { matched: code, retryable: true };
+  if (overloadCodes.has(errorType)) return { matched: errorType, retryable: true };
+  if (code === modelCapacityCode || errorType === modelCapacityCode)
+    return { matched: modelCapacityCode, retryable: false };
   const lower = message.toLowerCase();
-  if (lower.includes(capacityMessage)) return capacityMessage;
-  if (lower.includes("currently overloaded")) return "currently overloaded";
+  if (lower.includes(capacityMessage)) return { matched: capacityMessage, retryable: false };
+  if (lower.includes("currently overloaded"))
+    return { matched: "currently overloaded", retryable: true };
   return null;
 }
+
+const isCapacityCode = (value: string): boolean =>
+  overloadCodes.has(value) || value === modelCapacityCode;
 
 /** Classify one complete error declaration (the failure branch of the wire walk). */
 function classifyFailureEvent(
@@ -71,7 +100,8 @@ function classifyFailureEvent(
   direct: JsonRecord,
   nested: JsonRecord
 ): Decision {
-  const error = hasKeys(direct) ? direct : nested;
+  // A top-level `{type:"error", code, message}` payload is its own error body.
+  const error = hasKeys(direct) ? direct : hasKeys(nested) ? nested : event;
   const message = failureMessage(error, event);
   const code = lowerString(error.code);
   const errorType = lowerString(error.type);
@@ -79,7 +109,7 @@ function classifyFailureEvent(
   if (typeof status === "number" && status >= 400 && status < 500) return HANDOFF;
   // Input/quota/auth verdicts beat diagnostic prose that quotes overload.
   const concreteNonCapacity = [code, errorType].some(
-    (value) => !genericCodes.has(value) && !capacityCodes.has(value)
+    (value) => !genericCodes.has(value) && !isCapacityCode(value)
   );
   const unavailable = CODEX_SSE_MODEL_UNAVAILABLE_PATTERNS.find((pattern) =>
     message.toLowerCase().includes(pattern)
@@ -87,8 +117,10 @@ function classifyFailureEvent(
   if (unavailable)
     return { kind: "failure", matched: unavailable, message, modelUnavailable: true };
   if (concreteNonCapacity) return HANDOFF;
-  const matched = capacityMatch(code, errorType, message);
-  return matched ? { kind: "failure", matched, message: message || matched } : HANDOFF;
+  const capacity = capacityMatch(code, errorType, message);
+  return capacity
+    ? { kind: "failure", ...capacity, message: message || capacity.matched }
+    : HANDOFF;
 }
 
 function isNonEmptyDelta(type: unknown, event: JsonRecord): boolean {
@@ -101,6 +133,12 @@ function isNonEmptyDelta(type: unknown, event: JsonRecord): boolean {
   );
 }
 
+/** A non-message output item (function/custom tool call, web search, ...) is generated output. */
+function isToolItemEvent(event: JsonRecord): boolean {
+  const itemType = record(event.item).type;
+  return typeof itemType === "string" && itemType !== "message" && itemType !== "reasoning";
+}
+
 /** Accumulated output text after this event; null when the stream is real output (handoff). */
 function nextOutputText(type: unknown, event: JsonRecord, outputText: string): string | null {
   if (type === "response.output_text.delta" && typeof event.delta === "string") {
@@ -108,16 +146,50 @@ function nextOutputText(type: unknown, event: JsonRecord, outputText: string): s
     const trimmed = next.trim();
     return trimmed && !overloadText.startsWith(trimmed.toLowerCase()) ? null : next;
   }
-  return isNonEmptyDelta(type, event) ? null : outputText;
+  return isNonEmptyDelta(type, event) || isToolItemEvent(event) ? null : outputText;
 }
 
-/** Only complete error declarations can trigger fallback. Walk in wire order:
- * output already delivered in the same network chunk cannot be replaced by a 503.
- * Keep the existing narrow, whole-output fake-200 overload exception.
+/** Wire-order bootstrap inspector, fed incrementally with decoded text.
+ * Only complete error declarations can trigger fallback; output already delivered
+ * in the same network chunk cannot be replaced by a 503. Keeps the narrow,
+ * whole-output fake-200 overload exception. Comments, handshakes and other
+ * output-free frames are capped at MAX_BOOTSTRAP_FRAMES (9router parity): the
+ * 17th releases the stream so a long keep-alive bootstrap is never held.
  */
-export function inspectCodexSsePeek(text: string, streamEnded = false): Decision | null {
-  let outputText = "";
-  for (const event of completeCodexSseEvents(text, streamEnded)) {
+export class CodexSsePeekScanner {
+  private pending = "";
+  private outputText = "";
+  private bootstrapFrames = 0;
+
+  push(text: string): Decision | null {
+    this.pending += text;
+    // Hold back a trailing CR so a CRLF split across chunks is not a boundary.
+    const tailCr = this.pending.endsWith("\r") ? "\r" : "";
+    const body = tailCr ? this.pending.slice(0, -1) : this.pending;
+    const frames = body.replace(/\r\n|\r/g, "\n").split("\n\n");
+    this.pending = (frames.pop() ?? "") + tailCr;
+    for (const frame of frames) {
+      const decision = this.step(frame);
+      if (decision) return decision;
+    }
+    return null;
+  }
+
+  end(): Decision | null {
+    const tail = this.pending.replace(/\r\n|\r/g, "\n");
+    this.pending = "";
+    const decision = tail ? this.step(tail) : null;
+    if (decision) return decision;
+    return isOverloadOutput(this.outputText) ? overloadFailure() : null;
+  }
+
+  private step(frame: string): Decision | null {
+    const decoded = decodeCodexSseFrame(frame);
+    if (decoded.kind !== "event") {
+      if (!frame.trim()) return null;
+      return ++this.bootstrapFrames > MAX_BOOTSTRAP_FRAMES ? HANDOFF : null;
+    }
+    const event = decoded.event;
     const type = event.type;
     const response = record(event.response);
     const direct = record(event.error);
@@ -125,14 +197,22 @@ export function inspectCodexSsePeek(text: string, streamEnded = false): Decision
     if (isFailureEvent(event, response, direct, nested)) {
       // A partial candidate for the fake-output signature is output too; an
       // unrelated later failure must not replace it.
-      if (outputText) return HANDOFF;
+      if (this.outputText) return HANDOFF;
       return classifyFailureEvent(event, response, direct, nested);
     }
-    const next = nextOutputText(type, event, outputText);
+    const next = nextOutputText(type, event, this.outputText);
     if (next === null) return HANDOFF;
-    outputText = next;
+    const grew = next !== this.outputText;
+    this.outputText = next;
     if (type === "response.completed")
-      return isOverloadOutput(outputText) ? overloadFailure() : HANDOFF;
+      return isOverloadOutput(this.outputText) ? overloadFailure() : HANDOFF;
+    if (!grew && ++this.bootstrapFrames > MAX_BOOTSTRAP_FRAMES) return HANDOFF;
+    return null;
   }
-  return streamEnded && isOverloadOutput(outputText) ? overloadFailure() : null;
+}
+
+/** One-shot form of CodexSsePeekScanner (kept for callers/tests inspecting a whole prefix). */
+export function inspectCodexSsePeek(text: string, streamEnded = false): Decision | null {
+  const scanner = new CodexSsePeekScanner();
+  return scanner.push(text) ?? (streamEnded ? scanner.end() : null);
 }

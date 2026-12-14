@@ -43,6 +43,19 @@ test.after(() => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
+test("Codex credentials expose the pool size for the current fallback attempt", async () => {
+  const first = await seedCodexConnection({ name: "first", accessToken: "first-access" });
+  const second = await seedCodexConnection({ name: "second", accessToken: "second-access" });
+  await seedCodexConnection({ name: "inactive", accessToken: "inactive-access", isActive: false });
+
+  const pooled = await auth.getProviderCredentials("codex", null, null, "gpt-5.5");
+  assert.equal(pooled?.availableAccountCount, 2);
+
+  const fallback = await auth.getProviderCredentials("codex", first.id, null, "gpt-5.5");
+  assert.equal(fallback?.connectionId, second.id);
+  assert.equal(fallback?.availableAccountCount, 1);
+});
+
 test("Azox strict Codex mode does not select a recoverable inactive pin", async (t) => {
   const previous = process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE;
   process.env.AZOX_DISABLE_EXPLICIT_INACTIVE_PROBE = "1";
