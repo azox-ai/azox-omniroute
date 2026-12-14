@@ -41,6 +41,21 @@ function decodeSseFrame(frame: string): Record<string, unknown> | null {
   }
 }
 
+export type CodexSseFrame =
+  { kind: "comment" } | { kind: "event"; event: Record<string, unknown> } | { kind: "other" };
+
+/** Classify one complete (newline-normalized) SSE frame for the bootstrap peek:
+ * a frame without data (comment/keep-alive) is a `comment`; blank, `[DONE]` and
+ * malformed frames are `other` and declare nothing.
+ */
+export function decodeCodexSseFrame(frame: string): CodexSseFrame {
+  if (!frame.trim()) return { kind: "other" };
+  const { data } = readSseFrame(frame);
+  if (!data.length || !data.join("\n").trim()) return { kind: "comment" };
+  const event = decodeSseFrame(frame);
+  return event ? { kind: "event", event } : { kind: "other" };
+}
+
 /** Decode only dispatchable SSE events. A data field may span several lines,
  * and a named-only event uses its SSE label when JSON has no type. The peeker
  * retains at most its bounded prefix; downstream bytes are never rewritten.

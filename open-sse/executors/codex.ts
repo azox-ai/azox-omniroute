@@ -64,7 +64,10 @@ import {
   buildSyntheticResponsesFailureId,
   buildSyntheticResponsesFailedEvent,
 } from "../utils/responsesSequence.ts";
-import { inspectCodexSsePeek } from "./codex/ssePeekFailure.ts";
+import { CodexSsePeekScanner } from "./codex/ssePeekFailure.ts";
+import { waitForRetry } from "../utils/sleep.ts";
+import { retainHttpResponse } from "../utils/providerHttpAttempts.ts";
+import { UPSTREAM_RESPONDED_ERROR_TYPE } from "../utils/diagnostics.ts";
 import { normalizeCodexResponsesInput } from "../utils/responsesInputNormalization.ts";
 import * as prl from "../utils/providerRequestLogging.ts";
 import { loadCodexWreqModule } from "./codex/wreqLoader.ts";
@@ -87,7 +90,6 @@ import {
   normalizeCodexSummaryStreamOptions,
 } from "./codex/reasoningPolicy.ts";
 import { repairMissingCodexToolCallOutputs } from "./codex/toolCallRepair.ts";
-import { recoverCodexReasoningReplayRejection } from "./codex/reasoningReplayRejection.ts";
 import { resolveAppServerConfig } from "./codex/appServerConfig.ts";
 import { getResponsesSubpath } from "./codex/responsesSubpath.ts";
 import { inlineCodexRemoteImages } from "./codex/remoteImages.ts";
@@ -549,7 +551,7 @@ const CODEX_SSE_BLOCK_SEP_RE = /\r?\n\r?\n/;
 export function filterNonstandardCodexSse(response: Response, assumeSse = false): Response {
   const contentType = response.headers.get("content-type") || "";
   const isSse = contentType.includes("text/event-stream") || (assumeSse && contentType === "");
-  if (!response.body || !isSse) {
+  if (!isSse || !response.body) {
     return response;
   }
   const decoder = new TextDecoder();
@@ -666,10 +668,11 @@ export function terminateCodexHttpStreamOnTerminal(response: Response): Response
 // signature is found, convert the response into a real 503 so account rotation
 // kicks in. Otherwise re-assemble the stream from the peeked prefix + the
 // remaining upstream body so the passthrough stays byte-identical.
-// A capacity/overloaded rejection is delivered as the very first SSE event, so a
-// small peek window is enough — this bounds how much of a legitimate response we
-// buffer before giving up and passing the stream through unchanged.
-const CODEX_SSE_PEEK_MAX_BYTES = 8192;
+// Allow startup metadata before a rejection, but bound inspection to the 9router
+// bootstrap budget and stop as soon as generated output starts.
+const CODEX_SSE_PEEK_MAX_BYTES = 256 * 1024;
+const CODEX_SSE_MAX_RETRIES = 3;
+const CODEX_SSE_RETRY_DELAY_MS = 2_000;
 
 type CodexSseTransientErrorPeek =
   | {
@@ -678,6 +681,7 @@ type CodexSseTransientErrorPeek =
       replacementBody: null;
       timedOut?: false;
       modelUnavailable?: boolean;
+      retryable?: boolean;
     }
   | {
       matched: null;
@@ -685,6 +689,7 @@ type CodexSseTransientErrorPeek =
       replacementBody: ReadableStream<Uint8Array> | null;
       timedOut?: boolean;
       modelUnavailable?: false;
+      retryable?: false;
     };
 
 /**
@@ -716,9 +721,9 @@ export async function peekCodexSseTransientError(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const chunks: Uint8Array[] = [];
-  let text = "";
+  const scanner = new CodexSsePeekScanner();
   let peekedBytes = 0;
-  let decision: ReturnType<typeof inspectCodexSsePeek> = null;
+  let decision: ReturnType<CodexSsePeekScanner["push"]> = null;
 
   try {
     while (peekedBytes < CODEX_SSE_PEEK_MAX_BYTES) {
@@ -729,7 +734,7 @@ export async function peekCodexSseTransientError(
       if (done) {
         // Preserve the existing EOF-only model-unavailable/fake-output handling,
         // but never inspect an unfinished JSON prefix as a failure declaration.
-        decision = inspectCodexSsePeek(text + decoder.decode(), true);
+        decision = scanner.push(decoder.decode()) ?? scanner.end();
         break;
       }
       if (!value) continue;
@@ -738,8 +743,7 @@ export async function peekCodexSseTransientError(
       // bytes for passthrough, but do not inspect or decode beyond that budget.
       const prefix = value.subarray(0, CODEX_SSE_PEEK_MAX_BYTES - peekedBytes);
       peekedBytes += prefix.byteLength;
-      text += decoder.decode(prefix, { stream: true });
-      decision = inspectCodexSsePeek(text);
+      decision = scanner.push(decoder.decode(prefix, { stream: true }));
       if (decision) break;
     }
   } catch (err) {
@@ -761,6 +765,7 @@ export async function peekCodexSseTransientError(
       message: decision.message,
       replacementBody: null,
       modelUnavailable: decision.modelUnavailable === true,
+      retryable: decision.retryable === true,
     };
   }
 
@@ -774,6 +779,72 @@ export async function peekCodexSseTransientError(
   const replacementBody = buildCodexTimeoutSafePassthroughBody(chunks, upstreamReader, timeoutMs);
 
   return { matched: null, message: null, replacementBody };
+}
+
+async function handleCodexHttpResponse(
+  response: Response,
+  input: ExecuteInput,
+  resend?: () => Promise<Response>
+): Promise<Response> {
+  const count = input.credentials.availableAccountCount;
+  const singleAccount = count != null && count <= 1;
+  const assumeSse = input.stream === true;
+  for (let attempt = 0; response.ok; attempt++) {
+    // Inspect raw bootstrap frames before filtering codex.* events.
+    const peek = await peekCodexSseTransientError(response, undefined, assumeSse);
+    input.signal?.throwIfAborted();
+    if (
+      peek.matched &&
+      peek.retryable &&
+      singleAccount &&
+      resend &&
+      attempt < CODEX_SSE_MAX_RETRIES
+    ) {
+      input.log?.debug?.(
+        "RETRY",
+        `CODEX | SSE bootstrap overload, retry ${attempt + 1}/${CODEX_SSE_MAX_RETRIES}`
+      );
+      await waitForRetry(CODEX_SSE_RETRY_DELAY_MS, input.signal);
+      response = await resend();
+      continue;
+    }
+
+    let result = response;
+    if (peek.modelUnavailable) {
+      // A 400 lets model-scoped fallback lock the model on this connection.
+      input.log?.warn?.(
+        "FALLBACK",
+        `CODEX | SSE model unavailable "${peek.matched}" — returning 400`
+      );
+      result = errorResponse(HTTP_STATUS.BAD_REQUEST, peek.message);
+    } else if (peek.matched) {
+      input.log?.warn?.(
+        "RETRY",
+        `CODEX | SSE bootstrap error "${peek.matched}" — returning 503 for fallback`
+      );
+      result = errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message, {
+        code: "service_unavailable",
+        type: UPSTREAM_RESPONDED_ERROR_TYPE,
+      });
+    } else if (peek.timedOut) {
+      input.log?.warn?.("TIMEOUT", "CODEX | SSE peek read timed out — returning 504");
+      result = errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Upstream Codex SSE body read timed out");
+    } else if (peek.replacementBody) {
+      // Only touch streams identified as SSE by the peek (wreq-js #7536).
+      result = new Response(peek.replacementBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+      if (codexDropNonstandardEvents()) result = filterNonstandardCodexSse(result, assumeSse);
+      if (result.headers.get("content-type")?.includes("text/event-stream")) {
+        result = terminateCodexHttpStreamOnTerminal(result);
+      }
+    }
+    retainHttpResponse(response, result);
+    return result;
+  }
+  return response;
 }
 
 export function encodeResponseSseEvent(raw: string): { sse: string; terminal: boolean } {
@@ -945,75 +1016,9 @@ export class CodexExecutor extends BaseExecutor {
     }
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {
-      const replay = await recoverCodexReasoningReplayRejection(
-        await super.execute(nextInput),
-        nextInput.body,
-        (body) => super.execute({ ...nextInput, body }),
-        input.log
+      return this.executeHttp(nextInput, (response, resend) =>
+        handleCodexHttpResponse(response, nextInput, resend)
       );
-      const httpResult = replay.result;
-      if (replay.rejected) return httpResult;
-      if (codexDropNonstandardEvents()) {
-        const resp = (httpResult as { response?: Response }).response;
-        if (resp?.body) {
-          (httpResult as { response: Response }).response = filterNonstandardCodexSse(
-            resp,
-            input.stream === true
-          );
-        }
-      }
-      const resp = (httpResult as { response?: Response }).response;
-      if (resp) {
-        const peek = await peekCodexSseTransientError(resp, undefined, input.stream === true);
-        if (peek.modelUnavailable) {
-          // Model + account scoped: a 400 lets isModelScoped400 lock the model on this
-          // connection and advance the combo; a 503 would feed the provider breaker.
-          input.log?.warn?.(
-            "FALLBACK",
-            `CODEX | 200-OK SSE reported model unavailable "${peek.matched}" — converting to 400`
-          );
-          (httpResult as { response: Response }).response = errorResponse(
-            HTTP_STATUS.BAD_REQUEST,
-            peek.message
-          );
-        } else if (peek.matched) {
-          input.log?.warn?.(
-            "RETRY",
-            `CODEX | 200-OK SSE carried transient error "${peek.matched}" — converting to 503 for account fallback`
-          );
-          (httpResult as { response: Response }).response = errorResponse(
-            HTTP_STATUS.SERVICE_UNAVAILABLE,
-            peek.message
-          );
-        } else if (peek.timedOut) {
-          // #8020: the peek's first-chunk read never returned (upstream body went
-          // silent). Convert to a bounded 504 instead of letting the caller hang.
-          input.log?.warn?.(
-            "TIMEOUT",
-            "CODEX | 200-OK SSE peek read timed out — upstream body stalled, returning 504"
-          );
-          (httpResult as { response: Response }).response = errorResponse(
-            HTTP_STATUS.GATEWAY_TIMEOUT,
-            "Upstream Codex SSE body read timed out"
-          );
-        } else if (peek.replacementBody) {
-          (httpResult as { response: Response }).response = new Response(peek.replacementBody, {
-            status: resp.status,
-            statusText: resp.statusText,
-            headers: resp.headers,
-          });
-        }
-      }
-      const finalResp = (httpResult as { response?: Response }).response;
-      if (
-        finalResp?.ok &&
-        finalResp.body &&
-        finalResp.headers.get("content-type")?.includes("text/event-stream")
-      ) {
-        (httpResult as { response: Response }).response =
-          terminateCodexHttpStreamOnTerminal(finalResp);
-      }
-      return httpResult;
     }
 
     const url = CODEX_RESPONSES_WS_URL;
