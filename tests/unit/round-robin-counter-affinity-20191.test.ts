@@ -221,7 +221,14 @@ test("round-robin spans connection-expanded targets while prompt-cache affinity 
   for (const id of ids) assert.ok(served.includes(id), `connection ${id} must be hit`);
 });
 
-test("getSettings falls back to databaseSettings namespace for promptCacheAffinityEnabled (#20191)", async () => {
+test("getSettings falls back to databaseSettings namespace for promptCacheAffinityEnabled (#20191)", async (t) => {
+  // Exercise upstream storage precedence without Azox's default-off override.
+  const original = process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+  process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = "1";
+  t.after(() => {
+    if (original === undefined) delete process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+    else process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = original;
+  });
   const db = dbCore.getDbInstance();
 
   // Initially default is true

@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-codex-affinity-5903-"));
 process.env.DATA_DIR = TEST_DATA_DIR;
@@ -59,7 +60,8 @@ test.after(async () => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-test("codex session affinity wins over a per-request reset-aware forcedConnectionId (#5903)", async () => {
+test("codex session affinity wins over a per-request reset-aware forcedConnectionId (#5903)", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({
     fallbackStrategy: "reset-aware",
     codexSessionAffinityTtlMs: 60_000,

@@ -22,6 +22,10 @@ export const CODEX_HOSTED_TOOL_TYPES: ReadonlySet<string> = new Set([
   "mcp",
 ]);
 
+// Historical spellings of the hosted web-search tool. LiteLLM's Anthropic bridge
+// sends `web_search_preview`; Codex's hosted search only accepts `web_search`.
+const LEGACY_WEB_SEARCH_TYPE = /^web_search_preview(?:_\d{4}_\d{2}_\d{2})?$/;
+
 // #2980: a free-plan Codex account (workspacePlanType === "free", from the OAuth
 // id_token) cannot run the server-side `image_generation` hosted tool. The Codex
 // CLI injects it into every Responses request regardless of plan, so it must be
@@ -166,6 +170,19 @@ function normalizeAdditionalTools(input: unknown): void {
   }
 }
 
+// Live requests use the canonical hosted type; compaction replays keep the
+// versioned type that matches their historical web_search_call items.
+function canonicalizeHostedWebSearch(
+  tool: Record<string, unknown>,
+  preserveVersion?: boolean
+): boolean {
+  if (preserveVersion || typeof tool.type !== "string" || !LEGACY_WEB_SEARCH_TYPE.test(tool.type)) {
+    return false;
+  }
+  tool.type = "web_search";
+  return true;
+}
+
 export function normalizeCodexTools(
   body: Record<string, unknown>,
   options?: {
@@ -229,6 +246,7 @@ export function normalizeCodexTools(
       if (!toolType || hasFunctionObject || hasName) {
         return false;
       }
+      if (canonicalizeHostedWebSearch(tool, options?.preserveWebSearchPreviewVersion)) return true;
       if (hostedToolTypes.has(toolType)) {
         // #2980: drop the CLI-injected image_generation tool for free-plan
         // accounts, which can't run it server-side (upstream 400 otherwise).
@@ -325,6 +343,8 @@ export function normalizeCodexTools(
     !Array.isArray(body.tool_choice)
   ) {
     const toolChoice = body.tool_choice as Record<string, unknown>;
+    // `tool_choice` must name the same hosted type as the tool itself.
+    canonicalizeHostedWebSearch(toolChoice, options?.preserveWebSearchPreviewVersion);
     if (toolChoice.type === "function") {
       const rawName = typeof toolChoice.name === "string" ? toolChoice.name.trim() : "";
       if (!rawName || !validToolNames.has(rawName)) {

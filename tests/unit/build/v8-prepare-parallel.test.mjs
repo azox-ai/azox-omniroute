@@ -652,6 +652,24 @@ test("transform proofs match the same with and without the digest memo", () => {
   const plain = matchingTransformProofs(index, cache, "a.ts", "file:///r/a.ts");
   assert.equal(plain.length, 1);
   assert.equal(plain[0].suffixKind, "inline-source-map");
+  // TSX records the physical file in the map even for query-string imports.
+  assert.deepEqual(
+    matchingTransformProofs(index, cache, "a.ts", "file:///r/a.ts?case=first"),
+    plain
+  );
+  assert.deepEqual(
+    matchingTransformProofs(index, cache, "a.ts", "file:///other/a.ts?case=first"),
+    []
+  );
+  assert.deepEqual(
+    matchingTransformProofs(
+      index,
+      { ...cache, lineLengths: [10, 4, 0, 9] },
+      "a.ts",
+      "file:///r/a.ts?case=first"
+    ),
+    []
+  );
   for (let round = 0; round < 3; round++) {
     assert.deepEqual(
       matchingTransformProofs(index, structuredClone(cache), "a.ts", "file:///r/a.ts", digestOf),

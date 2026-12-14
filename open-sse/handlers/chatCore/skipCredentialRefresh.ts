@@ -8,6 +8,20 @@ import {
   isAnthropicOAuthProvider,
   isAnthropicRequestNotAllowed,
 } from "../../services/errorClassifier.ts";
+import { isPortalManagedConnection } from "@/lib/providers/portalManagedConnection";
+
+function isClaudeOAuthRequestRefusal(
+  provider: string,
+  status: number,
+  bodyText: string | null
+): boolean {
+  return (
+    status === 403 &&
+    bodyText !== null &&
+    isAnthropicOAuthProvider(provider) &&
+    isAnthropicRequestNotAllowed(bodyText)
+  );
+}
 
 /**
  * True when a 401/403 from `provider` cannot be cured by refreshing credentials.
@@ -20,13 +34,26 @@ import {
  *   re-send the refused conversation with a new token.
  * - A Claude OAuth 403 "Request not allowed" refuses this request, not the token: a refresh
  *   would rotate the refresh token and send the refused request into the enforcement again.
+ * - A Portal-managed connection has no local refresh token by design (LLM Portal
+ *   owns the rotating one), so a local refresh can only fail and then mark the row
+ *   `expired`/inactive. Recovery is the next Portal push, not a local refresh.
  *
  * The body is read from a clone so the caller can still consume the response.
  */
 export async function shouldSkipCredentialRefresh(
   provider: string | null | undefined,
-  response: Response
+  response: Response,
+  credentials?: Record<string, unknown> | null
 ): Promise<boolean> {
+  if (
+    isPortalManagedConnection({
+      providerSpecificData: (credentials?.providerSpecificData ?? null) as Record<
+        string,
+        unknown
+      > | null,
+    })
+  )
+    return true;
   if (isNoAuthProviderKey(provider)) return true;
   if (!provider) return false;
   const bodyText = await readResponseTextWithinCap(response.clone()).catch(() => null); // an unreadable or over-cap body cannot carry a safety code; keep the refresh
@@ -34,13 +61,7 @@ export async function shouldSkipCredentialRefresh(
   if (provider.toLowerCase() === "muse-code" && isMusePolicyRefusal(response.status, bodyText))
     return true;
   // Claude OAuth 403 "Request not allowed" refuses this request, not the token (REQUEST_REJECTED).
-  if (
-    response.status === 403 &&
-    bodyText !== null &&
-    isAnthropicOAuthProvider(provider) &&
-    isAnthropicRequestNotAllowed(bodyText)
-  )
-    return true;
+  if (isClaudeOAuthRequestRefusal(provider, response.status, bodyText)) return true;
   // Neither model nor account licence entitlements change by rotating the token.
   if (response.status === 403 && getM365FailureScope(provider, response.status, bodyText) !== null)
     return true;

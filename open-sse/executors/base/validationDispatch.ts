@@ -7,6 +7,8 @@ export type ProviderCredentials = {
   expiresAt?: string;
   connectionId?: string; // T07: used for API key rotation index
   maxConcurrent?: number | null;
+  /** Eligible account pool at selection time; absent when the pool is unknown. */
+  availableAccountCount?: number | null;
   /**
    * Optional per-model concurrency ceilings for this connection (see
    * ProviderCredentials in open-sse/types.d.ts). Normalized at credential

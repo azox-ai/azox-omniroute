@@ -4,6 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+// Exercise upstream affinity behavior, not the Azox default-off overlay.
+const originalAllowAffinity = process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = "1";
+
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-auth-full-account-"));
 process.env.DATA_DIR = dataDir;
 process.env.DISABLE_SQLITE_AUTO_BACKUP = "true";
@@ -52,6 +56,8 @@ test.beforeEach(async () => {
 });
 
 test.after(async () => {
+  if (originalAllowAffinity === undefined) delete process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+  else process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = originalAllowAffinity;
   semaphore.resetAll();
   core.resetDbInstance();
   apiKeysDb.resetApiKeyState();

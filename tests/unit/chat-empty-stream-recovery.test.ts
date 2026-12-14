@@ -30,7 +30,11 @@ const callLogs = await import("../../src/lib/usage/callLogs.ts");
 const { flushProxyLogsSync } = await import("../../src/lib/proxyLogger.ts");
 const originalFetch = globalThis.fetch;
 
-function claudeStream(text = "", stopReason: string | null = "end_turn"): Response {
+function claudeStream(
+  text = "",
+  stopReason: string | null = "end_turn",
+  emptyTextBlock = false
+): Response {
   const frames: Record<string, unknown>[] = [
     {
       type: "message_start",
@@ -44,7 +48,7 @@ function claudeStream(text = "", stopReason: string | null = "end_turn"): Respon
       },
     },
   ];
-  if (text) {
+  if (text || emptyTextBlock) {
     frames.push(
       { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
@@ -306,13 +310,13 @@ const nativeEmptyProtocols = [
 ];
 
 for (const protocol of nativeEmptyProtocols) {
-  for (const route of ["direct", "combo"] as const) {
-    test(`valid native ${protocol.name} empty ${route} completion stays 200 without another generation`, async () => {
+  for (const route of ["direct", "priority", "round-robin"] as const) {
+    test(`valid native ${protocol.name} empty ${route} completion stays 200`, async () => {
       const primary = await seedConnection(
         `native-empty-${protocol.provider}-${route}`,
         protocol.provider
       );
-      await seedConnection(
+      const fallback = await seedConnection(
         `native-empty-fallback-${protocol.provider}-${route}`,
         protocol.fallbackProvider
       );
@@ -328,12 +332,13 @@ for (const protocol of nativeEmptyProtocols) {
         return url.includes("/v1/messages") ? claudeStream() : codexResponsesStream();
       };
       let model = protocol.model;
-      if (route === "combo") {
+      if (route !== "direct") {
         model = `valid-native-empty-${protocol.provider}-${route}`;
         await combosDb.createCombo({
           name: model,
-          strategy: "priority",
+          strategy: route,
           models: [protocol.model, protocol.fallbackModel],
+          config: { maxRetries: 0, retryDelayMs: 0, maxGlobalAttempts: 2 },
         });
       }
 
@@ -343,13 +348,136 @@ for (const protocol of nativeEmptyProtocols) {
       const body = await response.text();
 
       assert.equal(response.status, 200, body);
-      assert.doesNotMatch(body, /Provider returned empty content/);
+      assert.match(response.headers.get("Content-Type") ?? "", /^text\/event-stream\b/);
+      assert.match(body, /data: \[DONE\]\n\n$/);
+      assert.doesNotMatch(body, /"error"\s*:/);
       assert.deepEqual(
         dispatches.map((dispatch) => dispatch.token),
-        [primary.token]
+        route === "direct" ? [primary.token] : [primary.token, fallback.token]
+      );
+      assert.equal(
+        response.headers.get("X-OmniRoute-Selected-Connection-Id"),
+        route === "direct" ? primary.id : fallback.id
       );
     });
   }
+}
+
+const finalFailures = {
+  provider: () =>
+    Response.json(
+      { error: { code: "empty_content", message: "upstream rejected" } },
+      { status: 502 }
+    ),
+  "SSE error": () =>
+    new Response(
+      'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"failed"}}\n\n',
+      {
+        headers: { "Content-Type": "text/event-stream" },
+      }
+    ),
+  transport: () =>
+    new Response(
+      new ReadableStream({ start: (controller) => controller.error(new Error("socket closed")) }),
+      {
+        headers: { "Content-Type": "text/event-stream" },
+      }
+    ),
+  "cut before message_stop": async () =>
+    new Response((await claudeStream().text()).split("event: message_stop")[0], {
+      headers: { "Content-Type": "text/event-stream" },
+    }),
+  "malformed native data frame": async () =>
+    new Response(
+      (await claudeStream().text()).replace(
+        "event: message_delta",
+        "data: {\n\nevent: message_delta"
+      ),
+      {
+        headers: { "Content-Type": "text/event-stream" },
+      }
+    ),
+};
+
+for (const strategy of ["priority", "round-robin"] as const) {
+  for (const [failure, fail] of Object.entries(finalFailures)) {
+    test(`${strategy} does not replace final ${failure} with an earlier clean empty stream`, async () => {
+      const first = await seedConnection("clean-before-error", "codex");
+      const last = await seedConnection("final-error");
+      const combo = await combosDb.createCombo({
+        name: `clean-before-error-${strategy}`,
+        strategy,
+        models: ["codex/gpt-6.1-sol-xhigh", "claude/claude-opus-5-5-xhigh"],
+        config: { maxRetries: 0, retryDelayMs: 0, maxGlobalAttempts: 2 },
+      });
+      const dispatches: string[] = [];
+      globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        if (!url.includes("/v1/messages") && !url.includes("/backend-api/codex/responses")) {
+          return Response.json({});
+        }
+        dispatches.push(
+          new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? ""
+        );
+        return url.includes("/v1/messages") ? fail() : codexResponsesStream();
+      };
+
+      const response = await handleChat(streamRequest({}, combo.name));
+      assert.ok(response.status >= 400, `${response.status}: ${await response.text()}`);
+      // A retryable SSE provider error may be replayed by the provider executor.
+      assert.deepEqual([...new Set(dispatches)], [first.token, last.token]);
+    });
+  }
+
+  test(`${strategy} delivers a Claude safety refusal without rotating`, async () => {
+    const refused = await seedConnection(`refused-${strategy}`);
+    const fallback = await seedConnection(`after-refusal-${strategy}`, "codex");
+    const combo = await combosDb.createCombo({
+      name: `refused-${strategy}`,
+      strategy,
+      models: ["claude/claude-opus-5-5-xhigh", "codex/gpt-6.1-sol-xhigh"],
+      config: { maxRetries: 0, retryDelayMs: 0, maxGlobalAttempts: 2 },
+    });
+    const dispatches: string[] = [];
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.includes("/v1/messages") && !url.includes("/backend-api/codex/responses")) {
+        return Response.json({});
+      }
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "");
+      if (token) dispatches.push(token);
+      return token === fallback.token
+        ? codexResponsesStream({ text: "UNEXPECTED" })
+        : claudeStream("", "refusal");
+    };
+
+    const response = await handleChat(streamRequest({}, combo.name));
+    const body = await response.text();
+    assert.equal(response.status, 200, body);
+    assert.match(body, /"finish_reason":"content_filter"/);
+    assert.deepEqual(dispatches, [refused.token]);
+  });
+
+  test(`${strategy} returns a clean final Claude stream with an empty text block as SSE`, async () => {
+    const single = await seedConnection(`clean-empty-block-${strategy}`);
+    const combo = await combosDb.createCombo({
+      name: `clean-empty-block-${strategy}`,
+      strategy,
+      models: ["claude/claude-opus-5-5-xhigh"],
+      config: { maxRetries: 0, retryDelayMs: 0, maxGlobalAttempts: 1 },
+    });
+    const dispatches = stubClaudeDispatches(() => claudeStream("", "end_turn", true));
+
+    const response = await handleChat(streamRequest({}, combo.name));
+    const body = await response.text();
+
+    assert.equal(response.status, 200, body);
+    assert.match(response.headers.get("Content-Type") ?? "", /^text\/event-stream\b/);
+    assert.match(body, /"finish_reason":"stop"/);
+    assert.match(body, /data: \[DONE\]\n\n$/);
+    assert.doesNotMatch(body, /"error"\s*:/);
+    assert.deepEqual(dispatches, [single.token]);
+  });
 }
 
 test("empty Claude lifecycle recovers on an eligible sibling before exposing a 502", async () => {

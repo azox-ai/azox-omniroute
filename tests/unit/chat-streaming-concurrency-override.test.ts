@@ -3,6 +3,10 @@ import test from "node:test";
 
 import { createChatPipelineHarness } from "../integration/_chatPipelineHarness.ts";
 
+// Exercise upstream affinity behavior, not the Azox default-off overlay.
+const originalAllowAffinity = process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = "1";
+
 const originalDisconnectGrace = process.env.STREAM_DISCONNECT_GRACE_PERIOD_MS;
 process.env.STREAM_DISCONNECT_GRACE_PERIOD_MS = "0";
 const harness = await createChatPipelineHarness("streaming-concurrency-override");
@@ -61,6 +65,8 @@ test.beforeEach(async () => {
 });
 
 test.after(async () => {
+  if (originalAllowAffinity === undefined) delete process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY;
+  else process.env.OMNIROUTE_ALLOW_SESSION_AFFINITY = originalAllowAffinity;
   proxyLogger.flushProxyLogsSync();
   accountSemaphore.resetAll();
   await rateLimitManager.__resetRateLimitManagerForTests();

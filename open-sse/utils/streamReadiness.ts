@@ -1,5 +1,6 @@
 import {
   getEmptyTurnDiagnostics,
+  hasCleanEmptyStreamTerminal,
   hasTrustedEmptyTurn,
   inheritEmptyTurnPolicy,
 } from "./emptyTurnPolicy.ts";
@@ -1113,6 +1114,7 @@ export async function ensureStreamReadiness(
           !contentWatcher.sawContent() &&
           !contentWatcher.sawError() &&
           !contentWatcher.sawLegitEmptyTerminal() &&
+          !hasCleanEmptyStreamTerminal(response) &&
           !hasTrustedEmptyTurn(response)
         ) {
           const reason = "Provider returned empty content";

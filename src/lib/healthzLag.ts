@@ -5,17 +5,65 @@ import { getHeapSpaceStatistics } from "node:v8";
 export const HEALTHZ_SLOW_LAG_MS = 200;
 const WARN_EVERY_MS = 10_000;
 
-let lastWarnAt = 0;
 let histogram: ReturnType<typeof monitorEventLoopDelay> | null = null;
 
+/**
+ * Diagnostics state is kept on `globalThis` under one process-wide key.
+ *
+ * The App Router bundles this module twice (instrumentation and the route
+ * handler each get their own copy), so module-level `let`s were private to each
+ * copy: the recorder started by `instrumentation-node.ts` incremented ITS
+ * `stallCount`, while `/api/monitoring/health` read a different copy's counter
+ * that never moved — the endpoint reported `eventLoopStall.count: 0` through
+ * multi-second stalls logged in the very same process. A single shared object
+ * makes every bundle copy read and write the same counters.
+ */
+const HEALTHZ_LAG_STATE_KEY = "__omnirouteHealthzLagState__";
+
+interface HealthzLagState {
+  /** Debounce timestamp of the last `/healthz` slow-lag warning. */
+  lastWarnAt: number;
+  stallTimer: ReturnType<typeof setInterval> | null;
+  stallOnTick: (() => void) | null;
+  stallLastTick: number;
+  stallCount: number;
+  stallMaxMs: number;
+  stallWarnedSampler: boolean;
+  lastHeapDiagnosticAt: number;
+}
+
+type GlobalWithHealthzLagState = typeof globalThis & {
+  __omnirouteHealthzLagState__?: HealthzLagState;
+};
+
+function healthzLagState(): HealthzLagState {
+  const scope = globalThis as GlobalWithHealthzLagState;
+  let state = scope[HEALTHZ_LAG_STATE_KEY];
+  if (!state) {
+    state = {
+      lastWarnAt: 0,
+      stallTimer: null,
+      stallOnTick: null,
+      stallLastTick: 0,
+      stallCount: 0,
+      stallMaxMs: 0,
+      stallWarnedSampler: false,
+      lastHeapDiagnosticAt: Number.NEGATIVE_INFINITY,
+    };
+    scope[HEALTHZ_LAG_STATE_KEY] = state;
+  }
+  return state;
+}
+
 export function resetHealthzLagWarnStateForTests(): void {
-  lastWarnAt = 0;
+  healthzLagState().lastWarnAt = 0;
 }
 
 export function shouldWarnHealthzLag(lagMs: number, now = Date.now()): boolean {
   if (!Number.isFinite(lagMs) || lagMs < HEALTHZ_SLOW_LAG_MS) return false;
-  if (now - lastWarnAt < WARN_EVERY_MS) return false;
-  lastWarnAt = now;
+  const state = healthzLagState();
+  if (now - state.lastWarnAt < WARN_EVERY_MS) return false;
+  state.lastWarnAt = now;
   return true;
 }
 
@@ -57,19 +105,11 @@ export interface EventLoopStallRecorderOptions {
   log?: (message: string) => void;
 }
 
-let stallTimer: ReturnType<typeof setInterval> | null = null;
-let stallOnTick: (() => void) | null = null;
-let stallLastTick = 0;
-let stallCount = 0;
-let stallMaxMs = 0;
-let stallWarnedSampler = false;
-
 // Opt-in, count-only diagnostics for unusually large V8 heaps.
 // Default off; never retain request bodies, stack traces, or heap snapshots.
 const HEAP_DIAGNOSTIC_INTERVAL_MS = 60_000;
 const DEFAULT_HEAP_DIAGNOSTIC_THRESHOLD_MB = 900;
 const MiB = 1024 * 1024;
-let lastHeapDiagnosticAt = Number.NEGATIVE_INFINITY;
 
 function maybeRecordHighHeap(
   nowMs: number,
@@ -77,7 +117,8 @@ function maybeRecordHighHeap(
   log: (message: string) => void
 ): void {
   if (process.env.OMNIROUTE_HEAP_DIAGNOSTICS_ENABLED !== "1") return;
-  if (nowMs - lastHeapDiagnosticAt < HEAP_DIAGNOSTIC_INTERVAL_MS) return;
+  const state = healthzLagState();
+  if (nowMs - state.lastHeapDiagnosticAt < HEAP_DIAGNOSTIC_INTERVAL_MS) return;
   const rawThreshold = Number(process.env.OMNIROUTE_HEAP_DIAGNOSTICS_THRESHOLD_MB);
   const thresholdMb =
     Number.isFinite(rawThreshold) && rawThreshold > 0
@@ -85,7 +126,7 @@ function maybeRecordHighHeap(
       : DEFAULT_HEAP_DIAGNOSTIC_THRESHOLD_MB;
   const memory = process.memoryUsage();
   if (memory.heapUsed < thresholdMb * MiB) return;
-  lastHeapDiagnosticAt = nowMs;
+  state.lastHeapDiagnosticAt = nowMs;
   const oldSpace = getHeapSpaceStatistics().find((space) => space.space_name === "old_space");
   log(
     "[HEALTHZ] high V8 heap " +
@@ -115,8 +156,9 @@ function resolveEventLoopStallThresholdMs(explicit?: number): number {
 }
 
 function warnSamplerOnce(log: (message: string) => void): void {
-  if (stallWarnedSampler) return;
-  stallWarnedSampler = true;
+  const state = healthzLagState();
+  if (state.stallWarnedSampler) return;
+  state.stallWarnedSampler = true;
   log("[HEALTHZ] event loop stall inflight sampler unavailable, using 0");
 }
 
@@ -146,8 +188,9 @@ export function startEventLoopStallRecorder(opts: EventLoopStallRecorderOptions 
   const now = opts.now ?? (() => performance.now());
   const sampler = opts.sampler ?? (() => 0);
   const log = opts.log ?? console.warn;
-  if (thresholdMs === 0 || stallTimer) return;
-  stallLastTick = now();
+  const state = healthzLagState();
+  if (thresholdMs === 0 || state.stallTimer) return;
+  state.stallLastTick = now();
   const onTick = () => {
     // Subtract the nominal 1 s interval: a healthy tick lands ~1000 ms after
     // the previous one, so the stall is the excess over the interval. A 6 s
@@ -155,12 +198,12 @@ export function startEventLoopStallRecorder(opts: EventLoopStallRecorderOptions 
     // assertion (5900..6750 ms, /6(\.0)?s/) covers the raw gap model, so the
     // simulated clock advances 7000 ms per freeze to produce a 6000 ms drift.
     const at = now();
-    const driftMs = Math.round(at - stallLastTick - EVENT_LOOP_STALL_INTERVAL_MS);
-    stallLastTick = at;
+    const driftMs = Math.round(at - state.stallLastTick - EVENT_LOOP_STALL_INTERVAL_MS);
+    state.stallLastTick = at;
     maybeRecordHighHeap(at, sampler, log);
     if (!Number.isFinite(driftMs) || driftMs <= thresholdMs) return;
-    stallCount += 1;
-    stallMaxMs = Math.max(stallMaxMs, driftMs);
+    state.stallCount += 1;
+    state.stallMaxMs = Math.max(state.stallMaxMs, driftMs);
     const seconds = Math.round(driftMs / 100) / 10;
     const memory = process.memoryUsage();
     const inflight = readInflightSample(sampler, log);
@@ -170,34 +213,37 @@ export function startEventLoopStallRecorder(opts: EventLoopStallRecorderOptions 
         `inflight=${inflight})`
     );
   };
-  stallTimer = setInterval(onTick, EVENT_LOOP_STALL_INTERVAL_MS);
-  stallTimer.unref?.();
-  stallOnTick = onTick;
+  state.stallTimer = setInterval(onTick, EVENT_LOOP_STALL_INTERVAL_MS);
+  state.stallTimer.unref?.();
+  state.stallOnTick = onTick;
 }
 
 /** Test seam: run one recorder tick without waiting on the interval. */
 export function tickEventLoopStallRecorderForTests(): void {
-  stallOnTick?.();
+  healthzLagState().stallOnTick?.();
 }
 
 export function stopEventLoopStallRecorder(): void {
-  if (stallTimer) {
-    clearInterval(stallTimer);
-    stallTimer = null;
+  const state = healthzLagState();
+  if (state.stallTimer) {
+    clearInterval(state.stallTimer);
+    state.stallTimer = null;
   }
-  stallOnTick = null;
+  state.stallOnTick = null;
 }
 
 export function resetEventLoopStallStatsForTests(): void {
-  stallLastTick = 0;
-  stallCount = 0;
-  stallMaxMs = 0;
-  stallWarnedSampler = false;
-  lastHeapDiagnosticAt = Number.NEGATIVE_INFINITY;
+  const state = healthzLagState();
+  state.stallLastTick = 0;
+  state.stallCount = 0;
+  state.stallMaxMs = 0;
+  state.stallWarnedSampler = false;
+  state.lastHeapDiagnosticAt = Number.NEGATIVE_INFINITY;
 }
 
 export function getEventLoopStallStats(): EventLoopStallStats {
-  return { count: stallCount, maxMs: stallMaxMs };
+  const state = healthzLagState();
+  return { count: state.stallCount, maxMs: state.stallMaxMs };
 }
 
 export function observeHealthzEventLoopLag(

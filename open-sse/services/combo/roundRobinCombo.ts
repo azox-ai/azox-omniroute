@@ -90,7 +90,12 @@ import {
   toRetryAfterDisplayValue,
 } from "./validateQuality.ts";
 import { isTrustedEmptyTurn } from "./emptyTurnTrust.ts";
-import { getEmptyTurnDiagnostics } from "../../utils/emptyTurnPolicy.ts";
+import {
+  getEmptyTurnDiagnostics,
+  hasCleanEmptyStreamTerminal,
+} from "../../utils/emptyTurnPolicy.ts";
+import { isNoReplayResponse } from "../../utils/noReplayResponse.ts";
+import { createFinalEmptyStream } from "./finalEmptyStream.ts";
 import {
   AGENTIC_STALL_COMBO_REASON,
   agenticStallOutcome,
@@ -510,6 +515,10 @@ export async function handleRoundRobinCombo({
   // #16438 opt-in (EMPTY_STREAM_SIBLING_RECOVERY_ENABLED): empty_content sibling retry,
   // abort-aware retry delay and the early-EOF provider-cooldown skip. Off = release path.
   const emptyStreamSiblingRecovery = isEmptyStreamSiblingRecoveryEnabled();
+  const finalEmptyStream =
+    clientRequestedStream && emptyStreamSiblingRecovery && !_clientManagedResponsesContext
+      ? createFinalEmptyStream()
+      : undefined;
   const preContentTransportRecovery =
     clientRequestedStream && resilienceSettings.streamRecovery.enabled === true;
   let encounteredTransportReadFailure = false;
@@ -758,6 +767,8 @@ export async function handleRoundRobinCombo({
           if (clientGone()) return errorResponse(499, "Client disconnected");
           globalAttempts++;
           if (globalAttempts > maxGlobalAttempts) {
+            const final = finalEmptyStream?.take();
+            if (final) return final;
             log.warn(
               "COMBO-RR",
               `Maximum combo attempts (${maxGlobalAttempts}) exceeded. Terminating loop to prevent runaway requests.`
@@ -849,6 +860,8 @@ export async function handleRoundRobinCombo({
           if (preContentTransportRecovery && signal?.aborted)
             return errorResponse(499, "Client disconnected");
           rrEvents.attempt();
+          const emptyStreamAttempt = finalEmptyStream?.beginAttempt();
+          if (emptyStreamAttempt?.replaced) fallbackCount++;
           const result = await Promise.race([
             handleSingleModel(attemptBody, modelStr, {
               ...targetForAttempt,
@@ -893,7 +906,8 @@ export async function handleRoundRobinCombo({
               config.responseValidation,
               preContentTransportRecovery ? signal : null,
               await isTrustedEmptyTurn(provider, result, targetForAttempt.connectionId),
-              preContentTransportRecovery
+              preContentTransportRecovery,
+              emptyStreamAttempt ? () => hasCleanEmptyStreamTerminal(result) : undefined
             );
             releaseQualityClone(rrClone, result, quality);
             if (preContentTransportRecovery && signal?.aborted) {
@@ -984,6 +998,11 @@ export async function handleRoundRobinCombo({
                 continue;
               fallbackCount++;
               break; // move to next model
+            }
+            if (quality.cleanEmptyStream && emptyStreamAttempt && !isNoReplayResponse(result)) {
+              recordedAttempts++;
+              emptyStreamAttempt.defer(result);
+              break;
             }
             // #13954 (opt-in): same contract as the priority loop (agenticStallFailover.ts).
             if (
@@ -1422,12 +1441,17 @@ export async function handleRoundRobinCombo({
         release();
       }
     }
+    if (!rrExpired && !signal?.aborted) {
+      const final = finalEmptyStream?.take();
+      if (final) return final;
+    }
   } catch (err) {
     // G4: unexpected exception in the round-robin loop must never crash the
     // request silently — surface a 500 instead of hanging the client.
     log.error?.("COMBO-RR", "Unexpected error in round-robin loop", err);
     return errorResponse(500, "Unexpected error in round-robin combo");
   } finally {
+    finalEmptyStream?.discard();
     if (rrLoopSafetyTimer) {
       clearTimeout(rrLoopSafetyTimer);
       rrLoopSafetyTimer = null;
