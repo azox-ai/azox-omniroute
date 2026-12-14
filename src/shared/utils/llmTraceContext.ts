@@ -215,7 +215,23 @@ function emitSummary(trace: LlmTrace, httpStatus: number | null, stream: boolean
   });
 }
 
-function finalizeResponse(trace: LlmTrace, response: Response): Response {
+const CLIENT_DISCONNECTED: Termination = {
+  outcome: "cancelled",
+  termination_reason: "client_disconnected",
+  observed_direction: "downstream",
+  error_status_from_upstream: null,
+};
+
+function isAbort(signal: AbortSignal | null | undefined, error?: unknown): boolean {
+  try {
+    if (signal?.aborted) return true;
+    return error instanceof Error && error.name === "AbortError";
+  } catch {
+    return false;
+  }
+}
+
+function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSignal | null): Response {
   try {
     if (!response || typeof response.status !== "number") return response;
     const contentType = response.headers?.get?.("content-type") || "";
@@ -244,8 +260,11 @@ function finalizeResponse(trace: LlmTrace, response: Response): Response {
           const { value, done: end } = await reader.read();
           if (end) {
             const handlerStatus = trace.handlerStatus ?? response.status;
+            // Client bỏ đi: tín hiệu hủy có thể đóng stream bên trong trước khi cancel() của lớp bọc chạy.
             finish(
-              trace.truncated
+              isAbort(signal) && !sawTerminal && !errorEvent
+                ? CLIENT_DISCONNECTED
+                : trace.truncated
                 // omniroute tự chèn finish_reason khi vendor không gửi (#7800): stream thực chất bị cắt
                 ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
                 : errorEvent
@@ -271,12 +290,16 @@ function finalizeResponse(trace: LlmTrace, response: Response): Response {
           }
           controller.enqueue(value);
         } catch (error) {
-          finish({ outcome: "failure", termination_reason: "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null });
+          finish(
+            isAbort(signal, error)
+              ? CLIENT_DISCONNECTED
+              : { outcome: "failure", termination_reason: "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null }
+          );
           controller.error(error);
         }
       },
       cancel(reason) {
-        finish({ outcome: "cancelled", termination_reason: "client_disconnected", observed_direction: "downstream", error_status_from_upstream: null });
+        finish(CLIENT_DISCONNECTED);
         return reader.cancel(reason).catch(() => {});
       },
     });
@@ -315,6 +338,12 @@ export function withLlmTrace<A extends unknown[]>(
       }
       throw error;
     }
-    return finalizeResponse(trace, response);
+    let signal: AbortSignal | null = null;
+    try {
+      signal = (request as { signal?: AbortSignal })?.signal ?? null;
+    } catch {
+      signal = null;
+    }
+    return finalizeResponse(trace, response, signal);
   };
 }
