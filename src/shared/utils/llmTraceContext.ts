@@ -36,6 +36,8 @@ export type LlmTrace = {
   skipKeys?: Set<string>;
   /** Combo sắp dựng câu trả lời CUỐI bằng hàm dựng response: bỏ đúng 1 lần ghi "skipped" kế tiếp. */
   suppressNextBuilderSkip?: boolean;
+  /** Đã ghi dòng tóm tắt: lần thử về muộn (executor quá hạn trả về sau, hedge thua) bị bỏ qua. */
+  closed?: boolean;
 };
 
 type HeaderBag = { get?: (name: string) => string | null | undefined } | null | undefined;
@@ -214,7 +216,7 @@ export function recordProviderAttempt(input: {
 }): void {
   try {
     const trace = getLlmTrace();
-    if (!trace) return;
+    if (!trace || trace.closed) return;
     const dispatchState = input.dispatchState === "skipped" ? "skipped" : "dispatched";
     if (dispatchState === "skipped") {
       // "skipped" được ghi từ hàm dựng response (unavailableResponse / modelCooldownResponse). Combo cũng dùng các hàm
@@ -333,6 +335,7 @@ function classifyByStatus(status: number, attempts: LlmTraceAttempt[]): Terminat
 }
 
 function emitSummary(trace: LlmTrace, httpStatus: number | null, stream: boolean, termination: Termination): void {
+  trace.closed = true;
   const attempts = trace.attempts;
   const dispatched = attempts.filter((a) => a.dispatch_state === "dispatched");
   const last = dispatched[dispatched.length - 1] || attempts[attempts.length - 1] || null;
