@@ -14,14 +14,14 @@
 
 ## v3.8.55-azox.4 — Codex SSE with an empty content-type (2026-12-14)
 
-On 2026-12-14 around 11:00 UTC, route `omnirouter-code--high` (one target,
-`cx/gpt-6.2-sol`) returned 502 `Provider returned empty content` after three
-attempts on one account. The native empty-turn observer recorded
-`eventCount: 0`, `unparsedFrames: 1` and no terminal event.
+On 2026-12-14 around 11:00 UTC, a Codex request returned HTTP 502
+`Provider returned empty content` after three attempts. The empty-turn
+observer recorded `eventCount: 0`, `unparsedFrames: 1` and no terminal event.
 
-Cause: chatgpt.com can answer a streaming request with SSE bytes and an empty
-`content-type`. `handleCodexHttpResponse` peeked that body as SSE but forwarded
-the empty header, so the observer parsed the whole stream as one JSON document.
+The regression test reproduces those parser symptoms with an SSE reply whose
+`content-type` is empty: `handleCodexHttpResponse` recognizes the body as SSE
+but forwards the empty header, so the observer tries to parse the whole stream
+as JSON. The incident logs did not retain the original upstream header.
 
 Fix (`open-sse/executors/codex.ts` on the core branch): a peeked streaming reply
 with no `content-type` is labelled `text/event-stream`. Non-streaming replies
@@ -47,7 +47,7 @@ attempts that returned 400 on one connection. In 10 of the 11 cases, the next
 client-level Codex request returned 200. The remaining one was followed by a
 client 502, `wreq-js response body failed`, a different error from the one
 fixed here. The logs do not record the cause of the 400s. No upstream-attempt
-400 appeared after the deploy.
+400 appeared in the post-deploy window above.
 
 Full record, including the backup location: [PR #32][pr-32] on the core branch.
 
