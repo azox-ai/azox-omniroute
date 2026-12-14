@@ -32,8 +32,10 @@ export type LlmTrace = {
   handlerStatus: number | null;
   truncated: boolean;
   attempts: LlmTraceAttempt[];
-  /** Lần thử "skipped" đã ghi (provider|model|reason): hàm dựng response có thể được gọi nhiều lần. */
+  /** Lần thử "skipped" đã ghi (provider|model|reason|target): hàm dựng response có thể được gọi nhiều lần. */
   skipKeys?: Set<string>;
+  /** Combo sắp dựng câu trả lời CUỐI bằng hàm dựng response: bỏ đúng 1 lần ghi "skipped" kế tiếp. */
+  suppressNextBuilderSkip?: boolean;
 };
 
 type HeaderBag = { get?: (name: string) => string | null | undefined } | null | undefined;
@@ -186,6 +188,12 @@ export function setLlmTraceCorrelationId(correlationId: string | null | undefine
   if (trace && value) trace.correlationId = value;
 }
 
+/** Combo gọi ngay trước khi dựng câu trả lời cuối bằng unavailableResponse / modelCooldownResponse. */
+export function markFinalComboResponse(): void {
+  const trace = getLlmTrace();
+  if (trace) trace.suppressNextBuilderSkip = true;
+}
+
 export function setLlmTraceHandlerStatus(status: number | null | undefined): void {
   const trace = getLlmTrace();
   if (trace && typeof status === "number") trace.handlerStatus = status;
@@ -201,16 +209,22 @@ export function recordProviderAttempt(input: {
   status?: number | null;
   dispatchState?: "dispatched" | "skipped";
   reason?: string | null;
+  /** Chỉ dùng để phân biệt các lần bỏ qua khác nhau (không ghi ra log). */
+  target?: string | null;
 }): void {
   try {
     const trace = getLlmTrace();
     if (!trace) return;
     const dispatchState = input.dispatchState === "skipped" ? "skipped" : "dispatched";
     if (dispatchState === "skipped") {
-      // "skipped" được ghi từ hàm dựng response (unavailableResponse / modelCooldownResponse), mà các hàm này
-      // cũng dựng câu trả lời CUỐI sau khi đã gọi vendor thật (combo hết target). Khi đó không phải lần thử bị bỏ qua.
-      if (trace.attempts.some((a) => a.dispatch_state === "dispatched")) return;
-      const key = `${input.provider ?? ""}|${input.model ?? ""}|${input.reason ?? ""}`;
+      // "skipped" được ghi từ hàm dựng response (unavailableResponse / modelCooldownResponse). Combo cũng dùng các hàm
+      // này để dựng câu trả lời CUỐI sau khi đã gọi vendor thật; khi đó combo đặt cờ một lần (markFinalComboResponse)
+      // và lần ghi đó không phải lần thử bị bỏ qua. Các lần bỏ qua thật (cooldown giữa chừng) vẫn được ghi.
+      if (trace.suppressNextBuilderSkip) {
+        trace.suppressNextBuilderSkip = false;
+        return;
+      }
+      const key = `${input.provider ?? ""}|${input.model ?? ""}|${input.reason ?? ""}|${String(input.target ?? "").slice(0, 300)}`;
       trace.skipKeys ??= new Set();
       if (trace.skipKeys.has(key)) return;
       trace.skipKeys.add(key);

@@ -824,7 +824,16 @@ export function unavailableResponse(
   retryAfter?: string | number | Date | null,
   retryAfterHuman?: string
 ) {
-  recordProviderAttempt({ status: statusCode, dispatchState: "skipped", reason: "all_accounts_unavailable" });
+  // Thông điệp thường mở đầu bằng "[provider/model]": lấy ra để phân biệt từng target bị bỏ qua.
+  const skippedTarget = /^\[([^/\]\s]+)\/([^\]\s]+)\]/.exec(String(message ?? ""));
+  recordProviderAttempt({
+    provider: skippedTarget?.[1] ?? null,
+    model: skippedTarget?.[2] ?? null,
+    status: statusCode,
+    dispatchState: "skipped",
+    reason: "all_accounts_unavailable",
+    target: String(message ?? ""),
+  });
   // #13672 (opt-in): only a concrete future retry time earns a Retry-After header, and the
   // body says whether one existed. Off: legacy header, always present and clamped to >= 1s.
   const provenance = isRetryAfterProvenanceEnabled();
@@ -932,7 +941,7 @@ export function modelCooldownResponse({
   retryAfterAt?: string | null;
   credentialsCoolingCount?: number | null;
 }) {
-  recordProviderAttempt({ model: model ?? null, status: 429, dispatchState: "skipped", reason: "model_cooldown" });
+  recordProviderAttempt({ model: model ?? null, status: 429, dispatchState: "skipped", reason: "model_cooldown", target: model ?? null });
   const retryAfterSec = normalizeRetryAfterSeconds(retryAfter);
   const resolvedRetryAfterAt =
     typeof retryAfterAt === "string" && retryAfterAt.length > 0

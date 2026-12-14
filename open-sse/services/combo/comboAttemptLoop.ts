@@ -74,6 +74,7 @@ import { isProviderInCooldown } from "../providerCooldownTracker.ts";
 import type { AttemptLoopDeps, AttemptLoopState, ExecuteTargetResult } from "./attemptLoopTypes.ts";
 import { getStrategyTraits } from "./strategyRegistry.ts";
 import { resolveSkippedConnectionCooldownTerminal } from "./skippedConnectionCooldown.ts";
+import { markFinalComboResponse } from "@/shared/utils/llmTraceContext";
 
 /** A second in-flight copy of a body larger than this sits in the TLS send buffer. */
 const HEDGE_MAX_BODY_BYTES = 256 * 1024;
@@ -948,6 +949,7 @@ export async function dispatchWithCooldownRetry(opts: {
       if (state.earliestRetryAfter && isRetryAfterEligibleStatus(status)) {
         const retryHuman = formatRetryAfter(toRetryAfterDisplayValue(state.earliestRetryAfter));
         deps.log.warn("COMBO", `All models failed | ${msg} (${retryHuman})`);
+        markFinalComboResponse(); // câu trả lời cuối sau các lần gọi thật: không phải lần thử bị bỏ qua
         return withQuotaExhaustionClassification(
           unavailableResponse(status, msg, state.earliestRetryAfter, retryHuman),
           terminal.quotaExhausted

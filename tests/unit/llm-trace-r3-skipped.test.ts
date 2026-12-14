@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { withLlmTrace, getLlmTrace, recordProviderAttempt } from "../../src/shared/utils/llmTraceContext.ts";
+import { withLlmTrace, getLlmTrace, recordProviderAttempt, markFinalComboResponse } from "../../src/shared/utils/llmTraceContext.ts";
 import { unavailableResponse } from "../../open-sse/utils/error.ts";
 import { captureStdout, req, enc, sseChunks, SSE, summaries, attempts, streamSummary } from "./llm-trace-r3-helpers.ts";
 
@@ -13,6 +13,7 @@ test("final unavailableResponse after real dispatched attempts adds no skipped a
     const handler = withLlmTrace("/v1/chat/completions", async () => {
       recordProviderAttempt({ provider: "p", model: "a", response: new Response("{}", { status: 500 }) });
       recordProviderAttempt({ provider: "p", model: "b", response: new Response("{}", { status: 502 }) });
+      markFinalComboResponse(); // review 4: combo đánh dấu câu trả lời cuối
       return unavailableResponse(503, "all combo targets failed");
     });
     await (await handler(req())).text();

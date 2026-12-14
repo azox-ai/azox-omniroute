@@ -164,6 +164,7 @@ import { resolveComboDailyReset } from "./comboDailyResetClock.ts";
 import { resolveTargetTokenLimit } from "./targetTokenLimit.ts";
 import { isProviderProbeResponse } from "../../../src/shared/utils/providerProbeResult.ts";
 import { recordLocalCircuitRefusal } from "./localCircuitRefusal.ts";
+import { markFinalComboResponse } from "@/shared/utils/llmTraceContext";
 
 /**
  * Handle round-robin combo: each request goes to the next model in circular order.
@@ -1552,6 +1553,7 @@ export async function handleRoundRobinCombo({
   if (earliestRetryAfter && isRetryAfterEligibleStatus(status)) {
     const retryHuman = formatRetryAfter(toRetryAfterDisplayValue(earliestRetryAfter));
     log.warn("COMBO-RR", `All models failed | ${msg} (${retryHuman})`);
+    markFinalComboResponse(); // câu trả lời cuối sau các lần gọi thật: không phải lần thử bị bỏ qua
     return unavailableResponse(status, msg, earliestRetryAfter, retryHuman);
   }
 
