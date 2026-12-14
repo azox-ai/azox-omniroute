@@ -141,6 +141,25 @@ function readHeader(headers: HeaderBag, name: string): string | null {
   }
 }
 
+/**
+ * Response từ undici (proxy transport) không phải Response toàn cục của Node nên `instanceof` trả false.
+ * Nhận diện theo hình dạng, cùng tiêu chí với isResponseLike (open-sse/handlers/chatCore/upstreamTimeouts.ts).
+ */
+function isResponseLike(value: unknown): value is Response {
+  if (value instanceof Response) return true;
+  if (!value || typeof value !== "object") return false;
+  const c = value as { status?: unknown; ok?: unknown; headers?: { get?: unknown } | null; text?: unknown; clone?: unknown };
+  return (
+    Object.prototype.toString.call(value) === "[object Response]" &&
+    typeof c.status === "number" &&
+    typeof c.ok === "boolean" &&
+    !!c.headers &&
+    typeof c.headers.get === "function" &&
+    typeof c.text === "function" &&
+    typeof c.clone === "function"
+  );
+}
+
 function shortId(): string {
   return randomUUID().replace(/-/g, "").slice(0, 16);
 }
@@ -269,8 +288,7 @@ export async function observeExecutorDispatch<T>(
   if (!scope.recorded) {
     try {
       const r = result as unknown as { response?: unknown; status?: unknown } | null;
-      const response =
-        result instanceof Response ? result : r && r.response instanceof Response ? r.response : null;
+      const response = isResponseLike(result) ? result : r && isResponseLike(r.response) ? r.response : null;
       recordProviderAttempt({
         ...meta,
         response,
