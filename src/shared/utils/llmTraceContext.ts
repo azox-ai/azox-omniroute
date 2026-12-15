@@ -26,7 +26,6 @@ export type LlmTrace = {
   correlationId: string | null;
   parentAttemptId: string | null;
   keyAlias: string | null;
-  teamAlias: string | null;
   route: string;
   startedAt: number;
   handlerStatus: number | null;
@@ -285,7 +284,6 @@ export function recordProviderAttempt(input: {
       dispatch_state: dispatchState,
       reason: bounded(input.reason),
       key_alias: trace.keyAlias,
-      team_alias: trace.teamAlias,
       provider: attempt.provider,
       model: attempt.model,
       account: attempt.account,
@@ -375,7 +373,6 @@ function emitSummary(trace: LlmTrace, httpStatus: number | null, stream: boolean
     correlation_id: trace.correlationId,
     parent_attempt_id: trace.parentAttemptId,
     key_alias: trace.keyAlias,
-    team_alias: trace.teamAlias,
     endpoint: trace.route,
     stream,
     http_status: httpStatus,
@@ -541,7 +538,6 @@ export function withLlmTrace<A extends unknown[]>(
       correlationId: readHeader(headers, "x-correlation-id"),
       parentAttemptId: readHeader(headers, "x-llm-attempt-id"),
       keyAlias: readHeader(headers, "x-llm-key-alias"),
-      teamAlias: readHeader(headers, "x-llm-team-alias"),
       route,
       startedAt: Date.now(),
       handlerStatus: null,
