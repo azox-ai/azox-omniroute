@@ -312,9 +312,16 @@ export async function observeExecutorDispatch<T>(
   const scope: DispatchScope = { recorded: false };
   const startedAt = Date.now();
   let result: T;
+  // invoked: phân biệt lỗi của executor (đi tiếp nguyên vẹn) với lỗi của chính phần truy vết trước khi gọi executor
+  let invoked = false;
   try {
-    result = await dispatchScopeStore().run(scope, execute);
+    result = await dispatchScopeStore().run(scope, () => {
+      invoked = true;
+      return execute();
+    });
   } catch (error) {
+    // Truy vết hỏng trước khi kịp gọi executor: gọi executor y như khi không bọc
+    if (!invoked) return await execute();
     if (!scope.recorded) recordProviderAttempt({ ...meta, error, startedAt });
     throw error;
   }
@@ -444,10 +451,16 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     const decoder = new TextDecoder();
     const scanner = createSseOutcomeScanner();
     let done = false;
-    const finish = (termination: Termination) => {
+    // termination là hàm: phân loại + ghi tóm tắt chạy trong try, lỗi truy vết không bao giờ làm hỏng stream của client
+    // hay chặn việc truyền hủy xuống upstream.
+    const finish = (termination: () => Termination) => {
       if (done || dead) return;
       done = true;
-      emitSummary(trace, response.status, true, termination);
+      try {
+        emitSummary(trace, response.status, true, termination());
+      } catch {
+        /* logging is best effort */
+      }
     };
     const wrapped = new ReadableStream<Uint8Array>({
       async pull(controller) {
@@ -463,7 +476,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
             const { sawTerminal, errorEvent } = scanner.state;
             const handlerStatus = trace.handlerStatus ?? response.status;
             // Client bỏ đi: tín hiệu hủy có thể đóng stream bên trong trước khi cancel() của lớp bọc chạy.
-            finish(
+            finish(() =>
               isAbort(signal) && !sawTerminal && !errorEvent
                 ? CLIENT_DISCONNECTED
                 : trace.truncated
@@ -489,7 +502,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
           }
           controller.enqueue(value);
         } catch (error) {
-          finish(
+          finish(() =>
             isAbort(signal, error)
               ? CLIENT_DISCONNECTED
               : { outcome: "failure", termination_reason: "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null }
@@ -502,7 +515,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         // Client đóng sau khi stream đã có sự kiện kết thúc hợp lệ (vd. ngay sau [DONE]): request đã hoàn tất.
         const { sawTerminal, errorEvent } = scanner.state;
         const handlerStatus = trace.handlerStatus ?? response.status;
-        finish(
+        finish(() =>
           sawTerminal && !errorEvent && !trace.truncated && handlerStatus < 400
             ? completedTermination(trace)
             : CLIENT_DISCONNECTED
@@ -545,9 +558,16 @@ export function withLlmTrace<A extends unknown[]>(
       attempts: [],
     };
     let response: Response;
+    // invoked: lỗi của handler đi tiếp nguyên vẹn; lỗi của phần truy vết trước khi kịp gọi handler thì chạy handler
+    // y như khi không bọc (không ném lỗi truy vết ra ngoài).
+    let invoked = false;
     try {
-      response = await traceStore().run(trace, () => handler(request, ...rest));
+      response = await traceStore().run(trace, () => {
+        invoked = true;
+        return handler(request, ...rest);
+      });
     } catch (error) {
+      if (!invoked) return handler(request, ...rest);
       try {
         emitSummary(trace, 500, false, { outcome: "failure", termination_reason: "unknown", observed_direction: null, error_status_from_upstream: null });
       } catch {
