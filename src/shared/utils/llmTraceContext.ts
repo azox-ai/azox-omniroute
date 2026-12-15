@@ -216,6 +216,10 @@ export function recordProviderAttempt(input: {
 }): void {
   try {
     const trace = getLlmTrace();
+    // Đánh đổi có chủ ý: sau dòng tóm tắt, lần thử về muộn (executor quá hạn trả về sau, hedge thua chạy tiếp)
+    // KHÔNG được ghi router_attempt nữa. Nhờ vậy không có dòng nào thuộc request xuất hiện sau tóm tắt và
+    // trace không bị đổi sau khi đã chốt; đổi lại, lần gọi vendor thật của hedge thua sẽ không thấy trong log truy vết
+    // (vẫn thấy ở log / usage riêng của omniroute). Tóm tắt phản ánh đúng những gì client đã nhận.
     if (!trace || trace.closed) return;
     const dispatchState = input.dispatchState === "skipped" ? "skipped" : "dispatched";
     if (dispatchState === "skipped") {
@@ -494,6 +498,9 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
     summarized = true; // dòng tóm tắt sẽ do stream ghi khi kết thúc
     return new Response(wrapped, { status: response.status, statusText: response.statusText, headers: response.headers });
   } catch {
+    // Không dựng được Response bọc: trả nguyên response gốc (body chưa bị đọc). Dòng tóm tắt ghi ngay ở đây theo
+    // kiểu không-stream (stream: false, phân loại theo status) — CỐ Ý: không còn lớp bọc để quan sát lúc stream
+    // kết thúc, nên chấp nhận mất phân loại theo nội dung SSE để vẫn đảm bảo đúng 1 dòng tóm tắt.
     dead = true;
     try {
       summarized = false;
