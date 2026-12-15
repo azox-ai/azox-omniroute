@@ -824,16 +824,20 @@ export function unavailableResponse(
   retryAfter?: string | number | Date | null,
   retryAfterHuman?: string
 ) {
-  // Thông điệp thường mở đầu bằng "[provider/model]": lấy ra để phân biệt từng target bị bỏ qua.
-  const skippedTarget = /^\[([^/\]\s]+)\/([^\]\s]+)\]/.exec(String(message ?? ""));
-  recordProviderAttempt({
-    provider: skippedTarget?.[1] ?? null,
-    model: skippedTarget?.[2] ?? null,
-    status: statusCode,
-    dispatchState: "skipped",
-    reason: "all_accounts_unavailable",
-    target: String(message ?? ""),
-  });
+  try {
+    // Thông điệp thường mở đầu bằng "[provider/model]": lấy ra để phân biệt từng target bị bỏ qua.
+    const skippedTarget = /^\[([^/\]\s]+)\/([^\]\s]+)\]/.exec(String(message ?? ""));
+    recordProviderAttempt({
+      provider: skippedTarget?.[1] ?? null,
+      model: skippedTarget?.[2] ?? null,
+      status: statusCode,
+      dispatchState: "skipped",
+      reason: "all_accounts_unavailable",
+      target: String(message ?? ""),
+    });
+  } catch {
+    /* truy vết không bao giờ làm hỏng request */
+  }
   // #13672 (opt-in): only a concrete future retry time earns a Retry-After header, and the
   // body says whether one existed. Off: legacy header, always present and clamped to >= 1s.
   const provenance = isRetryAfterProvenanceEnabled();
