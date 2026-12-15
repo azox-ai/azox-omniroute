@@ -222,11 +222,18 @@ export function recordProviderAttempt(input: {
       // "skipped" được ghi từ hàm dựng response (unavailableResponse / modelCooldownResponse). Combo cũng dùng các hàm
       // này để dựng câu trả lời CUỐI sau khi đã gọi vendor thật; khi đó combo đặt cờ một lần (markFinalComboResponse)
       // và lần ghi đó không phải lần thử bị bỏ qua. Các lần bỏ qua thật (cooldown giữa chừng) vẫn được ghi.
+      // Chỉ bỏ khi request đã có lần gọi thật: combo kết thúc mà chưa gọi target nào (mọi target bị bỏ qua trước khi
+      // gọi) thì câu trả lời cuối chính là lần bỏ qua, phải ghi để tóm tắt ra no_available_account.
       if (trace.suppressNextBuilderSkip) {
         trace.suppressNextBuilderSkip = false;
-        return;
+        if (trace.attempts.some((a) => a.dispatch_state === "dispatched")) return;
       }
-      const key = `${input.provider ?? ""}|${input.model ?? ""}|${input.reason ?? ""}|${String(input.target ?? "").slice(0, 300)}`;
+      // Gộp theo provider/model/lý do khi biết target (thông điệp lỗi có thể khác nhau giữa các lần dựng);
+      // chỉ khi không tách được provider/model mới dùng chính thông điệp để phân biệt.
+      const key =
+        input.provider && input.model
+          ? `${input.provider}|${input.model}|${input.reason ?? ""}`
+          : `${input.provider ?? ""}|${input.model ?? ""}|${input.reason ?? ""}|${String(input.target ?? "").slice(0, 300)}`;
       trace.skipKeys ??= new Set();
       if (trace.skipKeys.has(key)) return;
       trace.skipKeys.add(key);

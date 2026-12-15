@@ -51,6 +51,7 @@ test("final combo answer after real dispatches adds no skipped attempt", async (
 
 test("the final-combo flag is one-shot", async () => {
   const a = await run(() => {
+    recordProviderAttempt({ provider: "p", model: "a", response: new Response("{}", { status: 500 }) }); // review 5: cờ chỉ bỏ skip khi đã có lần gọi thật
     markFinalComboResponse();
     unavailableResponse(503, "All combo models unavailable");
     return unavailableResponse(503, "[p/z] cooling down");
