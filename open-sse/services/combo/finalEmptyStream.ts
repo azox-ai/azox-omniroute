@@ -1,3 +1,5 @@
+import { markEmptyFinalStream } from "@/shared/utils/llmTraceContext";
+
 /** Keep only the latest dispatched attempt's proven clean, empty SSE response. */
 export function createFinalEmptyStream() {
   let generation = 0;
@@ -27,6 +29,7 @@ export function createFinalEmptyStream() {
     take() {
       const response = pending;
       pending = undefined;
+      if (response) markEmptyFinalStream(); // chỉ log truy vết: câu trả lời cuối là stream rỗng hợp lệ
       return response;
     },
     discard,

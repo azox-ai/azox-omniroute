@@ -38,6 +38,8 @@ export type LlmTrace = {
   suppressNextBuilderSkip?: boolean;
   /** Đã ghi dòng tóm tắt: lần thử về muộn (executor quá hạn trả về sau, hedge thua) bị bỏ qua. */
   closed?: boolean;
+  /** Câu trả lời cuối là "stream rỗng hợp lệ" của combo (HTTP 200, không có nội dung): tóm tắt ghi empty_stream. */
+  emptyFinal?: boolean;
 };
 
 type HeaderBag = { get?: (name: string) => string | null | undefined } | null | undefined;
@@ -196,6 +198,12 @@ export function markFinalComboResponse(): void {
   if (trace) trace.suppressNextBuilderSkip = true;
 }
 
+/** Combo trả stream rỗng hợp lệ của target cuối cho client (finalEmptyStream.take()): chỉ ảnh hưởng dòng tóm tắt. */
+export function markEmptyFinalStream(): void {
+  const trace = getLlmTrace();
+  if (trace) trace.emptyFinal = true;
+}
+
 export function setLlmTraceHandlerStatus(status: number | null | undefined): void {
   const trace = getLlmTrace();
   if (trace && typeof status === "number") trace.handlerStatus = status;
@@ -345,6 +353,16 @@ function classifyByStatus(status: number, attempts: LlmTraceAttempt[]): Terminat
   return { outcome: "failure", termination_reason: "unknown", observed_direction: null, error_status_from_upstream: null };
 }
 
+/** Kết thúc thành công: stream rỗng hợp lệ của combo được ghi riêng để RCA thấy client nhận 200 nhưng không có nội dung. */
+function completedTermination(trace: LlmTrace): Termination {
+  return {
+    outcome: "success",
+    termination_reason: trace.emptyFinal ? "empty_stream" : "completed",
+    observed_direction: null,
+    error_status_from_upstream: null,
+  };
+}
+
 function emitSummary(trace: LlmTrace, httpStatus: number | null, stream: boolean, termination: Termination): void {
   trace.closed = true;
   const attempts = trace.attempts;
@@ -459,7 +477,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
                   : handlerStatus >= 400
                     ? classifyByStatus(handlerStatus, trace.attempts)
                     : sawTerminal
-                      ? { outcome: "success", termination_reason: "completed", observed_direction: null, error_status_from_upstream: null }
+                      ? completedTermination(trace)
                       : { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
             );
             controller.close();
@@ -489,7 +507,7 @@ function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSig
         const handlerStatus = trace.handlerStatus ?? response.status;
         finish(
           sawTerminal && !errorEvent && !trace.truncated && handlerStatus < 400
-            ? { outcome: "success", termination_reason: "completed", observed_direction: null, error_status_from_upstream: null }
+            ? completedTermination(trace)
             : CLIENT_DISCONNECTED
         );
         return (lockedReader ? lockedReader.cancel(reason) : body.cancel(reason)).catch(() => {});
