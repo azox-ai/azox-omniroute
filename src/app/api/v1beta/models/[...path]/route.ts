@@ -1,4 +1,5 @@
 import { buildClientRawRequest, handleChat } from "@/sse/handlers/chat";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 import { initTranslators } from "@omniroute/open-sse/translator/index.ts";
 import {
   convertOpenAIResponseToGemini,
@@ -50,7 +51,7 @@ export async function OPTIONS() {
  *
  * Ported from upstream decolua/9router#225 by @SteelMorgan.
  */
-export async function POST(request, { params }) {
+async function postImpl(request, { params }) {
   await ensureInitialized();
 
   let rawBody;
@@ -127,3 +128,5 @@ export async function POST(request, { params }) {
     );
   }
 }
+
+export const POST = withLlmTrace("/v1beta/models/*", postImpl);

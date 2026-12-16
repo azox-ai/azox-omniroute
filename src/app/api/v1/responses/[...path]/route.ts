@@ -1,4 +1,5 @@
 import { handleChat } from "@/sse/handlers/chat";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 import { initTranslators } from "@omniroute/open-sse/translator/index.ts";
 import { withChatAdmission } from "@/shared/middleware/withChatAdmission";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
@@ -38,4 +39,4 @@ async function postHandler(request) {
   return await handleChat(request);
 }
 
-export const POST = withChatAdmission(postHandler);
+export const POST = withLlmTrace("/v1/responses/*", withChatAdmission(postHandler));

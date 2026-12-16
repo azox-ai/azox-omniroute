@@ -1,4 +1,5 @@
 import { handleChat } from "@/sse/handlers/chat";
+import { withLlmTrace } from "@/shared/utils/llmTraceContext";
 import { initTranslators } from "@omniroute/open-sse/translator/index.ts";
 import { transformToOllama } from "@omniroute/open-sse/utils/ollamaTransform.ts";
 import { withChatAdmission } from "@/shared/middleware/withChatAdmission";
@@ -36,4 +37,4 @@ async function postHandler(request) {
   return transformToOllama(response, modelName);
 }
 
-export const POST = withChatAdmission(postHandler);
+export const POST = withLlmTrace("/v1/api/chat", withChatAdmission(postHandler));
