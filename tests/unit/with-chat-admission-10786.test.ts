@@ -86,7 +86,7 @@ test("responses admits inline before json; messages wrap withChatAdmission befor
     messages,
     /withChatAdmission\(\s*withInjectionGuard\(postHandler(?:,\s*\{[^}]*\})?\)\s*\)/
   );
-  assert.match(catchAll, /export const POST = withChatAdmission\(postHandler\)/);
+  assert.match(catchAll, /export const POST = (?:withLlmTrace\("[^"]+",\s*)?withChatAdmission\(postHandler\)\)?;/);
   assert.doesNotMatch(catchAll, /export async function POST/);
 });
 
@@ -102,6 +102,6 @@ test("remaining handleChat aliases wrap POST with withChatAdmission (#10790)", a
   for (const rel of files) {
     const src = readFileSync(new URL("../../" + rel, import.meta.url), "utf8");
     assert.match(src, /withChatAdmission/, rel);
-    assert.match(src, /export const POST = withChatAdmission\(postHandler\)/, rel);
+    assert.match(src, /export const POST = (?:withLlmTrace\("[^"]+",\s*)?withChatAdmission\(postHandler\)\)?;/, rel);
   }
 });
