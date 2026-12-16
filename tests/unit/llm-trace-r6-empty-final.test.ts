@@ -59,7 +59,7 @@ test("a deferred empty stream that is discarded does not mark later normal strea
     assert.equal(f.take(), undefined);
     return new Response(sseChunks(['data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"]), { status: 200, headers: SSE });
   });
-  assert.equal(summary.termination_reason, "completed");
+  assert.equal(summary.termination_reason, "headers_only", "not marked empty; stream end is not observed (D9 = a)");
 });
 
 test("final empty stream when the client leaves right after the terminal event is still empty_stream", async () => {

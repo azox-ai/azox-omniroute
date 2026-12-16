@@ -4,7 +4,7 @@
  * - Một trace / request, giữ trong AsyncLocalStorage riêng (không luồn tham số qua các lớp).
  * - Mỗi lần gọi vendor: 1 dòng JSON `llm_gateway.router_attempt` (attempt_id riêng, parent_attempt_id = x-llm-attempt-id).
  * - Lần thử bị bỏ qua trước khi gọi (cooldown / hết account): dispatch_state = "skipped".
- * - Cuối request: đúng 1 dòng `llm_gateway.request_summary`. Với SSE: ghi khi stream thực sự kết thúc.
+ * - Cuối request: đúng 1 dòng `llm_gateway.request_summary`. Ghi ngay khi có header (không quan sát stream; SSE: termination_reason = headers_only).
  *   http_status = mã thực tế đã gửi (stream đã bắt đầu thì 200); kết quả ở outcome / termination_reason.
  * Chỉ metadata: không ghi body, key hay header xác thực. Mọi lỗi của phần này bị nuốt, không ảnh hưởng request.
  */
@@ -29,7 +29,6 @@ export type LlmTrace = {
   route: string;
   startedAt: number;
   handlerStatus: number | null;
-  truncated: boolean;
   attempts: LlmTraceAttempt[];
   /** Lần thử "skipped" đã ghi (provider|model|reason|target): hàm dựng response có thể được gọi nhiều lần. */
   skipKeys?: Set<string>;
@@ -44,7 +43,7 @@ export type LlmTrace = {
 type HeaderBag = { get?: (name: string) => string | null | undefined } | null | undefined;
 
 type Termination = {
-  outcome: "success" | "failure" | "cancelled";
+  outcome: "success" | "failure" | "cancelled" | "unknown";
   termination_reason: string;
   observed_direction: "upstream" | "downstream" | null;
   error_status_from_upstream: number | null;
@@ -52,76 +51,6 @@ type Termination = {
 
 const MAX_FIELD = 256;
 const UPSTREAM_ID_HEADERS = ["x-request-id", "request-id", "x-amzn-requestid", "cf-ray"];
-// Nhận diện kết thúc / lỗi của SSE theo từng DÒNG (neo đầu dòng), không quét chuỗi tùy ý:
-// văn bản của model nằm trong JSON (đã escape) nên không bao giờ thành một dòng "data: [DONE]" hay "event: ...".
-const SSE_TERMINAL_EVENTS = new Set(["response.completed", "response.incomplete", "message_stop"]);
-const SSE_ERROR_EVENTS = new Set(["error", "response.failed"]);
-const SSE_FINISH = /"(?:finish_reason|stop_reason)"\s*:\s*"[A-Za-z_]+"/;
-const SSE_TYPE = /"type"\s*:\s*"([A-Za-z_.]+)"/;
-const SSE_LINE_HEAD = 4096; // dòng quá dài (nội dung lớn): chỉ giữ đầu + đuôi để phân loại
-const SSE_LINE_TAIL = 1024;
-
-function sseErrorMessage(payload: string): string {
-  try {
-    if (payload.length > 65536) return "error";
-    const obj = JSON.parse(payload) as Record<string, any>;
-    const err = obj?.error ?? obj?.response?.error;
-    const msg = err?.message ?? (typeof err === "string" ? err : null);
-    return typeof msg === "string" && msg ? msg.slice(0, 200) : "error";
-  } catch {
-    return "error";
-  }
-}
-
-/** Quét SSE theo dòng, giữ phần dòng dở dang giữa các chunk. Đã thấy lỗi thì dừng quét. */
-export function createSseOutcomeScanner() {
-  let partial = "";
-  const state = { sawTerminal: false, errorEvent: null as string | null };
-  const onLine = (raw: string) => {
-    if (state.errorEvent) return;
-    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (line.startsWith("event:")) {
-      const name = line.slice(6).trim();
-      if (SSE_ERROR_EVENTS.has(name)) state.errorEvent = name;
-      else if (SSE_TERMINAL_EVENTS.has(name)) state.sawTerminal = true;
-      return;
-    }
-    if (!line.startsWith("data:")) return;
-    const payload = line.slice(5).trim();
-    if (payload === "[DONE]") {
-      state.sawTerminal = true;
-      return;
-    }
-    if (!payload.startsWith("{")) return;
-    if (/^\{\s*"error"\s*:\s*[{"]/.test(payload)) { // "error": null / false không phải sự kiện lỗi
-      state.errorEvent = sseErrorMessage(payload);
-      return;
-    }
-    const type = SSE_TYPE.exec(payload.slice(0, 256))?.[1];
-    if (type && SSE_ERROR_EVENTS.has(type)) {
-      state.errorEvent = sseErrorMessage(payload);
-      return;
-    }
-    if (state.sawTerminal) return;
-    if ((type && SSE_TERMINAL_EVENTS.has(type)) || SSE_FINISH.test(payload)) state.sawTerminal = true;
-  };
-  return {
-    state,
-    push(text: string) {
-      if (state.errorEvent) return;
-      const parts = (partial + text).split("\n");
-      partial = parts.pop() ?? "";
-      if (partial.length > SSE_LINE_HEAD + SSE_LINE_TAIL * 2)
-        partial = partial.slice(0, SSE_LINE_HEAD) + partial.slice(-SSE_LINE_TAIL);
-      for (const line of parts) onLine(line);
-    },
-    end() {
-      if (partial) onLine(partial);
-      partial = "";
-    },
-  };
-}
-
 function traceStore(): AsyncLocalStorage<LlmTrace> {
   return getProcessStore("llmTrace.store", () => new AsyncLocalStorage<LlmTrace>());
 }
@@ -271,9 +200,6 @@ export function recordProviderAttempt(input: {
       const scope = dispatchScopeStore().getStore();
       if (scope) scope.recorded = true;
     }
-    // Cờ truncated do stream của lần thử trước đặt (lúc flush). Lần gọi vendor mới (retry / target combo khác)
-    // sinh stream mới: chỉ stream sau cùng mới là cái client nhận, nên xóa cờ cũ.
-    if (dispatchState === "dispatched") trace.truncated = false;
     emit({
       event: "llm_gateway.router_attempt",
       router: "omniroute",
@@ -413,131 +339,40 @@ function isAbort(signal: AbortSignal | null | undefined, error?: unknown): boole
   }
 }
 
-// Status không được có body: không bọc (new Response(body, {status}) sẽ ném lỗi).
-const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+const HEADERS_ONLY: Termination = {
+  outcome: "unknown",
+  termination_reason: "headers_only",
+  observed_direction: null,
+  error_status_from_upstream: null,
+};
 
+// D9 = (a): KHÔNG quan sát stream. Body (stream và non-stream) đi qua đúng object Response gốc: không bọc,
+// không đọc, không tee. Dòng tóm tắt ghi ngay khi có header. Với SSE thành công trạng thái cuối stream không biết
+// nên termination_reason = "headers_only". Bản quan sát stream nằm ở nhánh release/trace-stream.
 function finalizeResponse(trace: LlmTrace, response: Response, signal?: AbortSignal | null): Response {
-  let summarized = false;
-  let dead = false; // dựng Response bọc thất bại: lớp bọc bị bỏ, không được đọc body gốc hay ghi tóm tắt
-  const summarizeNonStream = () => {
-    if (summarized) return;
-    summarized = true;
-    const status = trace.handlerStatus ?? response.status;
-    const ok = status >= 200 && status < 300;
-    emitSummary(trace, response.status, false,
-      // Client bỏ đi khi đang chờ (vd. LiteLLM hết timeout): lỗi trả về là hệ quả của việc hủy, không phải của upstream.
-      !ok && isAbort(signal)
-        ? CLIENT_DISCONNECTED
-        : trace.truncated
-          ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
-          : classifyByStatus(status, trace.attempts));
-  };
   try {
     if (!response || typeof response.status !== "number") return response;
     const contentType = response.headers?.get?.("content-type") || "";
-    const body = response.body;
-    if (
-      !contentType.includes("text/event-stream") ||
-      !body ||
-      typeof body.getReader !== "function" ||
-      NULL_BODY_STATUSES.has(response.status)
-    ) {
-      summarizeNonStream();
-      return response;
-    }
-    // Chỉ lấy reader khi client bắt đầu đọc: nếu dựng Response mới thất bại, body gốc vẫn chưa bị khóa.
-    let lockedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    const getReader = () => (lockedReader ??= body.getReader());
-    const decoder = new TextDecoder();
-    const scanner = createSseOutcomeScanner();
-    let done = false;
-    // termination là hàm: phân loại + ghi tóm tắt chạy trong try, lỗi truy vết không bao giờ làm hỏng stream của client
-    // hay chặn việc truyền hủy xuống upstream.
-    const finish = (termination: () => Termination) => {
-      if (done || dead) return;
-      done = true;
-      try {
-        emitSummary(trace, response.status, true, termination());
-      } catch {
-        /* logging is best effort */
-      }
-    };
-    const wrapped = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (dead) return;
-        try {
-          const { value, done: end } = await getReader().read();
-          if (end) {
-            try {
-              scanner.end();
-            } catch {
-              /* chỉ để quan sát */
-            }
-            const { sawTerminal, errorEvent } = scanner.state;
-            const handlerStatus = trace.handlerStatus ?? response.status;
-            // Client bỏ đi: tín hiệu hủy có thể đóng stream bên trong trước khi cancel() của lớp bọc chạy.
-            finish(() =>
-              isAbort(signal) && !sawTerminal && !errorEvent
-                ? CLIENT_DISCONNECTED
-                : trace.truncated
-                // omniroute tự chèn finish_reason khi vendor không gửi (#7800): stream thực chất bị cắt
-                ? { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
-                : errorEvent
-                  ? { outcome: "failure", termination_reason: /closed before a terminal event/i.test(errorEvent) ? "upstream_truncated" : "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null }
-                  : handlerStatus >= 400
-                    ? classifyByStatus(handlerStatus, trace.attempts)
-                    : sawTerminal
-                      ? completedTermination(trace)
-                      : { outcome: "failure", termination_reason: "upstream_truncated", observed_direction: "upstream", error_status_from_upstream: null }
-            );
-            controller.close();
-            return;
-          }
-          if (value && !scanner.state.errorEvent) {
-            try {
-              scanner.push(decoder.decode(value, { stream: true }));
-            } catch {
-              /* chỉ để quan sát */
-            }
-          }
-          controller.enqueue(value);
-        } catch (error) {
-          finish(() =>
-            isAbort(signal, error)
-              ? CLIENT_DISCONNECTED
-              : { outcome: "failure", termination_reason: "upstream_read_error", observed_direction: "upstream", error_status_from_upstream: null }
-          );
-          controller.error(error);
-        }
-      },
-      cancel(reason) {
-        if (dead) return;
-        // Client đóng sau khi stream đã có sự kiện kết thúc hợp lệ (vd. ngay sau [DONE]): request đã hoàn tất.
-        const { sawTerminal, errorEvent } = scanner.state;
-        const handlerStatus = trace.handlerStatus ?? response.status;
-        finish(() =>
-          sawTerminal && !errorEvent && !trace.truncated && handlerStatus < 400
+    const stream = contentType.includes("text/event-stream");
+    const status = trace.handlerStatus ?? response.status;
+    const ok = status >= 200 && status < 300;
+    emitSummary(
+      trace,
+      response.status,
+      stream,
+      // Client bỏ đi khi đang chờ (vd. LiteLLM hết timeout): lỗi trả về là hệ quả của việc hủy, không phải của upstream.
+      !ok && isAbort(signal)
+        ? CLIENT_DISCONNECTED
+        : stream && ok
+          ? trace.emptyFinal
             ? completedTermination(trace)
-            : CLIENT_DISCONNECTED
-        );
-        return (lockedReader ? lockedReader.cancel(reason) : body.cancel(reason)).catch(() => {});
-      },
-    }, { highWaterMark: 0 }); // không kéo trước: chỉ đọc body gốc khi client đọc
-    summarized = true; // dòng tóm tắt sẽ do stream ghi khi kết thúc
-    return new Response(wrapped, { status: response.status, statusText: response.statusText, headers: response.headers });
+            : HEADERS_ONLY
+          : classifyByStatus(status, trace.attempts)
+    );
   } catch {
-    // Không dựng được Response bọc: trả nguyên response gốc (body chưa bị đọc). Dòng tóm tắt ghi ngay ở đây theo
-    // kiểu không-stream (stream: false, phân loại theo status) — CỐ Ý: không còn lớp bọc để quan sát lúc stream
-    // kết thúc, nên chấp nhận mất phân loại theo nội dung SSE để vẫn đảm bảo đúng 1 dòng tóm tắt.
-    dead = true;
-    try {
-      summarized = false;
-      summarizeNonStream();
-    } catch {
-      /* logging is best effort */
-    }
-    return response;
+    /* logging is best effort */
   }
+  return response;
 }
 
 /** Bọc route handler: tạo trace từ header của LiteLLM, chạy handler trong trace, ghi dòng tóm tắt. */
@@ -554,7 +389,6 @@ export function withLlmTrace<A extends unknown[]>(
       route,
       startedAt: Date.now(),
       handlerStatus: null,
-      truncated: false,
       attempts: [],
     };
     let response: Response;

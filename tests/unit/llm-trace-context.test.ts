@@ -102,25 +102,6 @@ test("upstream error keeps the real http status and reports the vendor status", 
   } finally { cap.restore(); }
 });
 
-test("synthesized finish_reason (truncated) is reported as failure despite HTTP 200 and [DONE]", async () => {
-  const cap = captureStdout();
-  try {
-    const handler = withLlmTrace("/v1/chat/completions", async () => {
-      recordProviderAttempt({ provider: "p", model: "m", response: new Response("", { status: 200 }) });
-      const trace = getLlmTrace();
-      if (trace) trace.truncated = true;
-      return new Response(sse('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), { headers: { "content-type": "text/event-stream" } });
-    });
-    const res = await handler(req());
-    assert.equal(summaries(cap.lines).length, 0, "summary waits for the stream to end");
-    await res.text();
-    const s = summaries(cap.lines)[0];
-    assert.equal(s.http_status, 200);
-    assert.equal(s.outcome, "failure");
-    assert.equal(s.termination_reason, "upstream_truncated");
-  } finally { cap.restore(); }
-});
-
 test("keepalive path: outer 200 stream but handler failed -> failure", async () => {
   const cap = captureStdout();
   try {
@@ -135,21 +116,6 @@ test("keepalive path: outer 200 stream but handler failed -> failure", async () 
     assert.equal(s.http_status, 200);
     assert.equal(s.handler_status, 500);
     assert.equal(s.outcome, "failure");
-  } finally { cap.restore(); }
-});
-
-test("client cancel is cancelled/client_disconnected", async () => {
-  const cap = captureStdout();
-  try {
-    const handler = withLlmTrace("/v1/chat/completions", async () =>
-      new Response(sse('data: {"choices":[{"delta":{"content":"o"}}]}\n\n', false), { headers: { "content-type": "text/event-stream" } }));
-    const res = await handler(req());
-    const reader = res.body!.getReader();
-    await reader.read();
-    await reader.cancel("gone");
-    const s = summaries(cap.lines)[0];
-    assert.equal(s.outcome, "cancelled");
-    assert.equal(s.termination_reason, "client_disconnected");
   } finally { cap.restore(); }
 });
 

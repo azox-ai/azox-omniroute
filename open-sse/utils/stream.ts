@@ -135,7 +135,6 @@ import { isTerminalStreamPayload, markUpstreamDone } from "./streamTerminalHelpe
 import { restoreResponsesToolNames } from "../translator/helpers/responsesToolNameRestore.ts";
 import { withBuyerCostMicro, type StreamCompletePayload } from "./streamCompletePayload.ts";
 import { readBuyerCostMicro, registerStreamBuyerCost } from "./buyerCostMicro.ts";
-import { getLlmTrace } from "@/shared/utils/llmTraceContext";
 
 function isLateOutputProbeEnabled(): boolean {
   try {
@@ -914,7 +913,6 @@ export function createSSEStream(options: StreamOptions = {}) {
   let passthroughHasToolCalls = false;
   /** Passthrough: whether a chunk with non-null finish_reason was seen (#7800) */
   let passthroughSawFinishReason = false;
-  const llmTrace = getLlmTrace(); // giữ tham chiếu lúc tạo stream (flush có thể chạy ngoài context)
   /** Passthrough: the upstream's own terminal finish_reason ("length", …). Kept for
    * the assembled body so the cache-store truncation guard can see a cut turn. */
   let passthroughFinishReason: string | null = null;
@@ -3273,7 +3271,6 @@ export function createSSEStream(options: StreamOptions = {}) {
               // (pi CLI) reject the stream with "Stream ended without finish_reason".
               // Synthesize a terminal chunk when the upstream omitted one.
               if (shouldEmitDoneTerminator && !passthroughSawFinishReason) {
-                if (llmTrace) llmTrace.truncated = true; // vendor không gửi finish_reason: stream bị cắt
                 const syntheticFinishChunk = buildSyntheticChatChunk(
                   passthroughResponsesId,
                   model,

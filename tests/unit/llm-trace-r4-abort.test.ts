@@ -31,20 +31,3 @@ test("non-stream: aborted signal but 200 answer stays success", async () => {
   } finally { cap.restore(); }
 });
 
-test("cancel after a terminal event with no error -> completed", async () => {
-  const cap = captureStdout();
-  try {
-    const handler = withLlmTrace("/v1/chat/completions", async () =>
-      new Response(new ReadableStream<Uint8Array>({
-        start(c) { c.enqueue(enc.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')); },
-      }), { headers: SSE }));
-    const res = await handler(req());
-    const reader = res.body!.getReader();
-    await reader.read();
-    await reader.cancel("client closed after [DONE]");
-    const s = summaries(cap.lines);
-    assert.equal(s.length, 1);
-    assert.equal(s[0].outcome, "success");
-    assert.equal(s[0].termination_reason, "completed");
-  } finally { cap.restore(); }
-});
