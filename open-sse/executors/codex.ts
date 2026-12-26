@@ -781,6 +781,61 @@ export async function peekCodexSseTransientError(
   return { matched: null, message: null, replacementBody };
 }
 
+function passthroughCodexSse(
+  response: Response,
+  body: ReadableStream<Uint8Array>,
+  assumeSse: boolean
+): Response {
+  // Only touch streams identified as SSE by the peek (wreq-js #7536).
+  // A streaming reply with an empty content-type was peeked as SSE, so label
+  // it: downstream observers otherwise parse the whole stream as one JSON
+  // body and never see its terminal event.
+  const headers = new Headers(response.headers);
+  if (!headers.get("content-type")) headers.set("content-type", "text/event-stream");
+  let result = new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  if (codexDropNonstandardEvents()) result = filterNonstandardCodexSse(result, assumeSse);
+  return result.headers.get("content-type")?.includes("text/event-stream")
+    ? terminateCodexHttpStreamOnTerminal(result)
+    : result;
+}
+
+function responseFromCodexPeek(
+  response: Response,
+  peek: CodexSseTransientErrorPeek,
+  input: ExecuteInput,
+  assumeSse: boolean
+): Response {
+  if (peek.modelUnavailable) {
+    // A 400 lets model-scoped fallback lock the model on this connection.
+    input.log?.warn?.(
+      "FALLBACK",
+      `CODEX | SSE model unavailable "${peek.matched}" — returning 400`
+    );
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, peek.message);
+  }
+  if (peek.matched) {
+    input.log?.warn?.(
+      "RETRY",
+      `CODEX | SSE bootstrap error "${peek.matched}" — returning 503 for fallback`
+    );
+    return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message, {
+      code: "service_unavailable",
+      type: UPSTREAM_RESPONDED_ERROR_TYPE,
+    });
+  }
+  if (peek.timedOut) {
+    input.log?.warn?.("TIMEOUT", "CODEX | SSE peek read timed out — returning 504");
+    return errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Upstream Codex SSE body read timed out");
+  }
+  return peek.replacementBody
+    ? passthroughCodexSse(response, peek.replacementBody, assumeSse)
+    : response;
+}
+
 async function handleCodexHttpResponse(
   response: Response,
   input: ExecuteInput,
@@ -809,43 +864,7 @@ async function handleCodexHttpResponse(
       continue;
     }
 
-    let result = response;
-    if (peek.modelUnavailable) {
-      // A 400 lets model-scoped fallback lock the model on this connection.
-      input.log?.warn?.(
-        "FALLBACK",
-        `CODEX | SSE model unavailable "${peek.matched}" — returning 400`
-      );
-      result = errorResponse(HTTP_STATUS.BAD_REQUEST, peek.message);
-    } else if (peek.matched) {
-      input.log?.warn?.(
-        "RETRY",
-        `CODEX | SSE bootstrap error "${peek.matched}" — returning 503 for fallback`
-      );
-      result = errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, peek.message, {
-        code: "service_unavailable",
-        type: UPSTREAM_RESPONDED_ERROR_TYPE,
-      });
-    } else if (peek.timedOut) {
-      input.log?.warn?.("TIMEOUT", "CODEX | SSE peek read timed out — returning 504");
-      result = errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, "Upstream Codex SSE body read timed out");
-    } else if (peek.replacementBody) {
-      // Only touch streams identified as SSE by the peek (wreq-js #7536).
-      // A streaming reply with an empty content-type was peeked as SSE, so label
-      // it: downstream observers otherwise parse the whole stream as one JSON
-      // body and never see its terminal event.
-      const headers = new Headers(response.headers);
-      if (!headers.get("content-type")) headers.set("content-type", "text/event-stream");
-      result = new Response(peek.replacementBody, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
-      if (codexDropNonstandardEvents()) result = filterNonstandardCodexSse(result, assumeSse);
-      if (result.headers.get("content-type")?.includes("text/event-stream")) {
-        result = terminateCodexHttpStreamOnTerminal(result);
-      }
-    }
+    const result = responseFromCodexPeek(response, peek, input, assumeSse);
     retainHttpResponse(response, result);
     return result;
   }
