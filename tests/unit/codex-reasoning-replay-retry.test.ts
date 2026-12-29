@@ -18,7 +18,7 @@ process.env.DATA_DIR = TEST_DATA_DIR;
 
 const { CodexExecutor, __setCodexWebSocketTransportForTesting } =
   await import("../../open-sse/executors/codex.ts");
-const { stripUndecryptableReasoning } =
+const { readCodexReasoningReplayRejection, stripUndecryptableReasoning } =
   await import("../../open-sse/executors/codex/reasoningReplayRejection.ts");
 const { checkFallbackError } = await import("../../open-sse/services/accountFallback.ts");
 
@@ -59,7 +59,7 @@ function requestBody() {
   };
 }
 
-type Captured = { body: Record<string, unknown> };
+type Captured = { url: string; headers: Record<string, string>; body: Record<string, unknown> };
 
 async function executeAgainst(
   responses: Response[],
@@ -69,8 +69,12 @@ async function executeAgainst(
   const executor = new CodexExecutor();
   const originalFetch = globalThis.fetch;
   const calls: Captured[] = [];
-  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
-    calls.push({ body: JSON.parse(String(init?.body ?? "{}")) });
+  globalThis.fetch = (async (url: unknown, init?: { body?: unknown; headers?: HeadersInit }) => {
+    calls.push({
+      url: String(url),
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
+      body: JSON.parse(String(init?.body ?? "{}")),
+    });
     const next = responses.shift();
     if (!next) throw new Error("unexpected extra upstream call");
     return next;
@@ -91,7 +95,9 @@ async function executeAgainst(
 
 function encryptedItems(wireBody: Record<string, unknown>): unknown[] {
   return (wireBody.input as Record<string, unknown>[]).filter(
-    (item) => item && item.encrypted_content !== undefined
+    (item) =>
+      item &&
+      (item.encrypted_content !== undefined || item.reasoning_encrypted_content !== undefined)
   );
 }
 
@@ -100,15 +106,25 @@ test.after(async () => {
   await cleanupTempDataDir(TEST_DATA_DIR);
 });
 
-test("stripUndecryptableReasoning removes ciphertext, drops empty items, never mutates", () => {
+test("stripUndecryptableReasoning drops every reasoning item and both ciphertext fields", () => {
   const body = requestBody();
+  body.input.push(
+    { type: "reasoning", summary: [{ type: "summary_text", text: "summary only" }] },
+    {
+      type: "message",
+      role: "assistant",
+      encrypted_content: "other ciphertext",
+      reasoning_encrypted_content: "inline ciphertext",
+    } as (typeof body.input)[number]
+  );
+  const original = structuredClone(body);
   const { body: stripped, removed } = stripUndecryptableReasoning(body);
-  assert.equal(removed, 2);
+  assert.equal(removed, 4);
   assert.deepEqual((stripped as { input: unknown[] }).input, [
-    { type: "reasoning", summary: [{ type: "summary_text", text: "keep this summary" }] },
     { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+    { type: "message", role: "assistant" },
   ]);
-  assert.equal(encryptedItems(body).length, 2, "the caller's body is untouched");
+  assert.deepEqual(body, original, "the caller's body is untouched");
 
   const plain = { input: [{ type: "message", role: "user", content: "hi" }] };
   assert.deepEqual(stripUndecryptableReasoning(plain), { body: plain, removed: 0 });
@@ -126,7 +142,18 @@ test("retries once on the same account without the ciphertext and returns the su
   assert.equal(calls.length, 2);
   assert.equal(encryptedItems(calls[0].body).length, 2, "first attempt keeps the ciphertext");
   assert.equal(encryptedItems(calls[1].body).length, 0, "retry carries no ciphertext");
+  assert.equal(
+    (calls[1].body.input as Record<string, unknown>[]).some((item) => item.type === "reasoning"),
+    false,
+    "retry carries no reasoning item"
+  );
+  assert.equal(calls[1].url, calls[0].url, "retry reuses the prepared URL");
+  assert.deepEqual(calls[1].headers, calls[0].headers, "retry reuses the prepared headers");
+  const { input: _firstInput, ...firstRest } = calls[0].body;
+  const { input: _retryInput, ...retryRest } = calls[1].body;
+  assert.deepEqual(retryRest, firstRest, "only the replayed history changes");
   assert.equal(JSON.stringify(calls[1].body).includes("rs_dropme"), false);
+  assert.equal(JSON.stringify(calls[1].body).includes("keep this summary"), false);
   assert.ok(
     (calls[1].body.input as Record<string, unknown>[]).some(
       (item) => item.type === "message" && item.role === "user"
@@ -134,7 +161,7 @@ test("retries once on the same account without the ciphertext and returns the su
   );
   assert.equal(encryptedItems(body).length, 2, "the caller's body is untouched");
   const logged = JSON.stringify(warnings);
-  assert.match(logged, /2 encrypted reasoning item/);
+  assert.match(logged, /2 reasoning state item/);
   assert.equal(logged.includes("foreign-secret"), false, "ciphertext never reaches logs");
   assert.equal(logged.includes("ciphertext-only"), false, "ciphertext never reaches logs");
 });
@@ -156,6 +183,80 @@ test("does not retry when the rejected history carries no encrypted reasoning", 
   assert.equal(calls.length, 1);
   assert.equal(result.response.status, 400);
   assert.equal((await result.response.json()).error.code, "invalid_encrypted_content");
+});
+
+test("does not retry once request preparation has dropped a summary-only reasoning item", async () => {
+  const { result, calls } = await executeAgainst([replayRejection()], {
+    model: "gpt-5.5",
+    input: [
+      { type: "reasoning", summary: [{ type: "summary_text", text: "summary" }] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+    ],
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.stringify(calls[0].body.input).includes('"reasoning"'), false);
+  assert.equal(result.response.status, 400);
+  assert.equal((await result.response.json()).error.code, "invalid_encrypted_content");
+});
+
+test("does not resend a non-replayable request", async () => {
+  const executor = new CodexExecutor();
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    return replayRejection();
+  }) as typeof fetch;
+  try {
+    const result = await executor.execute({
+      model: "gpt-5.5",
+      body: requestBody(),
+      stream: true,
+      credentials: { accessToken: "codex-token" },
+      nonReplayableRequest: true,
+    });
+    assert.equal(calls, 1);
+    assert.equal((await result.response.json()).error.code, "invalid_encrypted_content");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("retries on the invalid_encrypted_content code even without the verify message", async () => {
+  const { result, calls } = await executeAgainst([
+    upstreamError({
+      message: "bad",
+      type: "invalid_request_error",
+      code: "invalid_encrypted_content",
+    }),
+    sseOk(),
+  ]);
+  assert.equal(calls.length, 2);
+  assert.equal(result.response.status, 200);
+});
+
+test("an oversized 400 body is not buffered or classified as a replay rejection", async () => {
+  const { result, calls } = await executeAgainst([
+    upstreamError({ message: VERIFY_FAILED, code: "", padding: "x".repeat(32 * 1024) }),
+  ]);
+  assert.equal(calls.length, 1);
+  assert.equal(result.response.status, 400);
+  await result.response.body?.cancel();
+});
+
+test("a stalled 400 body does not hang the replay classifier", { timeout: 10_000 }, async () => {
+  const stalled = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":{"message":"The encrypted'));
+      },
+    }),
+    { status: 400, headers: { "Content-Type": "application/json" } }
+  );
+  const started = Date.now();
+  assert.equal(await readCodexReasoningReplayRejection(stalled), null);
+  assert.ok(Date.now() - started < 4_000, "classification gives up within its time bound");
+  await stalled.body?.cancel().catch(() => undefined);
 });
 
 test("does not retry unrelated 400s", async () => {

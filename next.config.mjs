@@ -135,6 +135,9 @@ const nextConfig = {
     // different /sw.js?v=<id> URL so the browser treats it as an update
     // instead of keeping the old generation in control. Falls back to a
     // value that is unique per build run when git is absent (CI tarball).
+    // AZOX: display-only build version shown in the dashboard sidebar
+    // (e.g. "3.8.54-azox.3" from the git tag). Empty → package.json version.
+    NEXT_PUBLIC_OMNIROUTE_DISPLAY_VERSION: process.env.OMNIROUTE_DISPLAY_VERSION || "",
     NEXT_PUBLIC_SW_BUILD_ID:
       process.env.OMNIROUTE_SW_BUILD_ID || process.env.SOURCE_VERSION || `${Date.now()}`,
   },

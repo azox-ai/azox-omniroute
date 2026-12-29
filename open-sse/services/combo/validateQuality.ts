@@ -252,6 +252,7 @@ function messageDeltaEndsLifecycle(parsed: Record<string, unknown>): boolean {
 interface OpenAiLifecycleFlags {
   hasChoicePayload: boolean;
   hasTerminalMarker: boolean;
+  hasContentFilter: boolean;
 }
 
 /** Update `flags` in place from one parsed OpenAI-shape SSE `data:` payload. */
@@ -262,6 +263,12 @@ function applyOpenAiLifecycleEvent(
   if (!isOpenAIChoicesPayload(parsed)) return;
   flags.hasChoicePayload = true;
   if (hasOpenAIFinishReason(parsed)) flags.hasTerminalMarker = true;
+  if (
+    Array.isArray(parsed.choices) &&
+    parsed.choices.some((choice) => isRecord(choice) && choice.finish_reason === "content_filter")
+  ) {
+    flags.hasContentFilter = true;
+  }
 }
 
 /**
@@ -412,6 +419,7 @@ export interface ResponseQualityResult {
   valid: boolean;
   reason?: string;
   clonedResponse?: Response;
+  cleanEmptyStream?: boolean;
   upstreamFailure?: StreamingUpstreamFailure;
 }
 
@@ -470,7 +478,8 @@ export async function validateResponseQuality(
   responseValidation?: ResponseValidationConfig | null,
   signal?: AbortSignal | null,
   trustedEmptyTurn: boolean | (() => boolean) = false,
-  preContentTransportRecovery = false
+  preContentTransportRecovery = false,
+  hasCleanNativeTerminal?: () => boolean
 ): Promise<ResponseQualityResult> {
   const permitsEmptyTurn = () =>
     typeof trustedEmptyTurn === "function" ? trustedEmptyTurn() : trustedEmptyTurn;
@@ -545,7 +554,11 @@ export async function validateResponseQuality(
       stopReason: null,
     };
     // #7285: OpenAI-shape lifecycle tracking, parallel to `sse` above.
-    const openAi: OpenAiLifecycleFlags = { hasChoicePayload: false, hasTerminalMarker: false };
+    const openAi: OpenAiLifecycleFlags = {
+      hasChoicePayload: false,
+      hasTerminalMarker: false,
+      hasContentFilter: false,
+    };
     // User log 1784230812441-bf3789: the previous `!sawAnyBytes` gate below let
     // ANY byte — even unparseable garbage with no SSE framing at all — pass
     // combo failover through. These two flags are tracked in parallel to
@@ -774,6 +787,19 @@ export async function validateResponseQuality(
             return { valid: true, clonedResponse: buildReplayResponse(reader) };
           }
 
+          // A trusted native refusal can reach the client as an OpenAI content filter.
+          // Preserve it as a terminal result, never as a clean empty fallback.
+          if (openAi.hasContentFilter && permitsEmptyTurn()) {
+            return { valid: true, clonedResponse: buildReplayResponse(reader) };
+          }
+
+          // This admission requires both a drained client SSE stream with no usable output
+          // and a separately observed native terminal. The translator can synthesize [DONE].
+          if (sawTerminator && hasCleanNativeTerminal?.()) {
+            reader.releaseLock();
+            return { valid: true, cleanEmptyStream: true };
+          }
+
           if (sse.hasMessageStart && sse.hasLifecycleEnd && !sse.hasRealContent) {
             // A first-party Claude empty turn with an ordinary stop is a valid
             // response. Require the final message_stop and NO opened blocks:
@@ -783,7 +809,8 @@ export async function validateResponseQuality(
               sse.hasMessageStop &&
               !sse.hasContentBlock &&
               (sse.stopReason === "refusal" ||
-                (permitsEmptyTurn() &&
+                (!hasCleanNativeTerminal &&
+                  permitsEmptyTurn() &&
                   (sse.stopReason === "end_turn" || sse.stopReason === "stop_sequence")))
             ) {
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
@@ -852,7 +879,7 @@ export async function validateResponseQuality(
           // `outcome === "content"` branch above and never reaches here —
           // this branch only fires on genuinely empty completions.
           if (openAi.hasChoicePayload && openAi.hasTerminalMarker) {
-            if (permitsEmptyTurn())
+            if (!hasCleanNativeTerminal && permitsEmptyTurn())
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
             log.warn?.(
               "COMBO",

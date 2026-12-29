@@ -173,6 +173,7 @@ import {
   reapplyStrippedFields,
 } from "./base/fieldDowngradeRecovery.ts";
 import { applyAdvisorUndecryptableRecovery } from "./base/advisorRecovery.ts";
+import { recoverCodexReasoningReplayRejection } from "./codex/reasoningReplayRejection.ts";
 import { stripRedactThinkingBetaForVisibleThinking } from "./base/redactThinkingBeta.ts";
 
 function parseSerializedBody(bodyString: string): unknown {
@@ -782,6 +783,13 @@ export class BaseExecutor {
 
   /** Dispatch a validated provider request through its recovery loop and transport hook. */
   async execute(input: ExecuteInput): Promise<ExecutorExecuteResult> {
+    return this.executeHttp(input);
+  }
+
+  protected async executeHttp(
+    input: ExecuteInput,
+    inspectResponse?: (response: Response, resend?: () => Promise<Response>) => Promise<Response>
+  ): Promise<ExecutorExecuteResult> {
     const {
       model,
       body,
@@ -1041,6 +1049,10 @@ export class BaseExecutor {
       }
 
       try {
+        const preparedSend: {
+          response?: Response;
+          resend?: () => Promise<Response>;
+        } = {};
         /** Bound connection startup while using the provider-specific wire transport. */
         const fetchWithStartTimeout = async (requestUrl: string, requestOptions: RequestInit) => {
           signal?.throwIfAborted();
@@ -1071,7 +1083,7 @@ export class BaseExecutor {
           try {
             // Strict-validation fence (tip) first, then the connect-time DNS-rebinding guard
             // for operator-supplied base URLs (#13330) as the transport.
-            return await validationFetch(
+            const dispatched = await validationFetch(
               input.validationDispatch,
               this.provider,
               model,
@@ -1099,6 +1111,17 @@ export class BaseExecutor {
                   )
                 )
             )(requestUrl, optionsWithSignal);
+            if (inspectResponse && !skipUpstreamRetry && !nonReplayableRequest && dispatched.ok) {
+              // Reuse the wire request that produced this response, not the original
+              // body (a recovery may already have replaced it).
+              const prepared = {
+                ...requestOptions,
+                headers: { ...(requestOptions.headers as Record<string, string>) },
+              };
+              preparedSend.response = dispatched;
+              preparedSend.resend = () => fetchWithStartTimeout(requestUrl, prepared);
+            }
+            return dispatched;
           } finally {
             if (timeoutId) clearTimeout(timeoutId);
           }
@@ -1860,6 +1883,29 @@ export class BaseExecutor {
           }
         }
 
+        // Codex foreign encrypted reasoning: strip all reasoning state and replay this prepared request once.
+        let replayWire = "";
+        const replay =
+          this.provider === "codex"
+            ? await recoverCodexReasoningReplayRejection(
+                response,
+                transformedBody,
+                nonReplayableRequest
+                  ? undefined
+                  : async (b) => {
+                      replayWire = await serializeRetryBody(b);
+                      return fetchWithStartTimeout(url, { ...fetchOptions, body: replayWire });
+                    },
+                log,
+                signal
+              )
+            : null;
+        if (replay && replay.body !== transformedBody) {
+          transformedBody = replay.body;
+          serializedBody = wireIsLiveJson ? transformedBody : parseSerializedBody(replayWire);
+        }
+        if (replay) response = replay.response;
+
         // Claude OAuth usage wall: accept the slow-lane offer / claim the weekly
         // session-limit reset and retry the SAME account instead of surfacing the 429
         // (which would cool the connection down). Runs AFTER every 400-driven retry
@@ -1944,6 +1990,12 @@ export class BaseExecutor {
           continue;
         }
 
+        if (response.ok && inspectResponse) {
+          response = await inspectResponse(
+            response,
+            response === preparedSend.response ? preparedSend.resend : undefined
+          );
+        }
         return {
           response,
           upstreamHttpSelection: selectHttpResponse(response),

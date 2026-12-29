@@ -292,7 +292,10 @@ test("chat completions route emits early keepalive while waiting for stream read
   assert.match(response.headers.get("content-type") || "", /text\/event-stream/);
 
   const body = await readAll(response);
-  assert.match(body, /data: \{"id":"chatcmpl-keepalive","object":"chat\.completion\.chunk"/);
+  assert.match(
+    body,
+    /data: \{"id":"chatcmpl-keepalive-[0-9a-f-]{36}","object":"chat\.completion\.chunk"/
+  );
   assert.match(body, /OK/);
   assert.match(body, /\[DONE\]/);
 });

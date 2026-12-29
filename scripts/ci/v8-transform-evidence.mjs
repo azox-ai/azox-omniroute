@@ -342,9 +342,17 @@ export function matchingTransformProofs(index, cache, sourcePath, originUrl, dig
   if (!descriptors.length) return [];
   const digest = digestOf(cache.data);
   const matches = descriptors.flatMap(({ layouts, ...entry }) => {
-    if (entry.sourceUrl !== originUrl || entry.normalizedMapSha256 !== digest) return [];
+    if (entry.normalizedMapSha256 !== digest) return [];
+    const exactUrl = entry.sourceUrl === originUrl;
+    // TSX's inline map identifies the physical source, not the query-string
+    // import. A sourceURL trailer, however, must retain the exact URL binding.
+    const queryAlias = originUrl.startsWith(`${entry.sourceUrl}?`);
     return layouts
-      .filter((layout) => isDeepStrictEqual(layout.lineLengths, cache.lineLengths))
+      .filter(
+        (layout) =>
+          (exactUrl || (queryAlias && layout.suffixKind === "inline-source-map")) &&
+          isDeepStrictEqual(layout.lineLengths, cache.lineLengths)
+      )
       .map((layout) => ({ ...entry, ...layout }));
   });
   // Repeated writes of the same code/map are the same transform. Distinct

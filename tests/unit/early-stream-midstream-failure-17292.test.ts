@@ -50,6 +50,27 @@ async function fixture(protocol: (typeof protocols)[number]) {
   return { upstream, reader, client, deadline, cancellations: () => cancellations };
 }
 
+// Responses streams must end on a parseable `response.failed` terminal event
+// (azox F4), never on a rejected body or a bare EOF.
+function assertResponsesFailure(text: string) {
+  const terminal = text.split(/\n\n/).filter(Boolean).at(-1)!;
+  assert.match(terminal, /^event: response.failed\ndata: /);
+  const data = JSON.parse(terminal.split("\ndata: ")[1]);
+  assert.equal(data.type, "response.failed");
+  assert.equal(data.response.status, "failed");
+  assert.equal(data.response.error.code, "stream_disconnected");
+  assert.equal((text.match(/event: response.failed/g) || []).length, 1);
+  assert.doesNotMatch(text, /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/);
+}
+
+async function drain(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  let text = "";
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    text += decoder.decode(next.value);
+  }
+  return text;
+}
+
 for (const protocol of protocols) {
   for (const [label, chunk] of [
     ["LF", 'data: {"delta":"hello"}\n\n'],
@@ -63,22 +84,41 @@ for (const protocol of protocols) {
       const raw = new Error("secret-token upstream-private-host");
       raw.stack = "PRIVATE_UPSTREAM_STACK";
       f.upstream.error(raw);
-      // Not a rejected body (Claude Code reports that as a malformed stream) and
-      // not a quiet EOF (that would pass the failed turn off as complete).
-      const next = await pending;
-      assert.equal(next.done, false);
-      const text = decoder.decode(next.value);
-      if (protocol.errorFrame) {
-        assert.equal(text, decoder.decode(protocol.errorFrame));
+      if (protocol.name === "responses") {
+        let text = "";
+        let next = await pending;
+        while (!next.done) {
+          text += decoder.decode(next.value);
+          next = await f.reader.read();
+        }
+        const terminal = text.split(/\n\n/).filter(Boolean).at(-1)!;
+        assert.match(terminal, /^event: response.failed\ndata: /);
+        const data = JSON.parse(terminal.split("\ndata: ")[1]);
+        assert.equal(data.type, "response.failed");
+        assert.equal(data.response.status, "failed");
+        assert.equal(data.response.error.code, "stream_disconnected");
+        assert.equal((text.match(/event: response.failed/g) || []).length, 1);
+        assert.doesNotMatch(text, /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/);
+        await f.reader.closed;
+        assert.equal((await f.reader.read()).done, true);
       } else {
-        assert.match(text, /^event: error\ndata: /);
+        // Not a rejected body (Claude Code reports that as a malformed stream) and
+        // not a quiet EOF (that would pass the failed turn off as complete).
+        const next = await pending;
+        assert.equal(next.done, false);
+        const text = decoder.decode(next.value);
+        if (protocol.errorFrame) {
+          assert.equal(text, decoder.decode(protocol.errorFrame));
+        } else {
+          assert.match(text, /^event: error\ndata: /);
+        }
+        assert.equal((text.match(/\ndata: |^data: /g) || []).length, 1);
+        const data = JSON.parse(text.split("data: ")[1].trim());
+        assert.equal(data.error.message, "Upstream stream failed before completion.");
+        assert.doesNotMatch(text, /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/);
+        assert.equal((await f.reader.read()).done, true);
+        await f.reader.closed;
       }
-      assert.equal((text.match(/\ndata: |^data: /g) || []).length, 1);
-      const data = JSON.parse(text.split("data: ")[1].trim());
-      assert.equal(data.error.message, "Upstream stream failed before completion.");
-      assert.doesNotMatch(text, /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/);
-      assert.equal((await f.reader.read()).done, true);
-      await f.reader.closed;
       assert.equal(getEventListeners(f.client.signal, "abort").length, 0);
       assert.equal(getEventListeners(f.deadline.signal, "abort").length, 0);
       assert.equal(f.deadline.signal.aborted, false);
@@ -93,6 +133,12 @@ for (const protocol of protocols) {
     await f.reader.read();
     const pending = f.reader.read();
     f.upstream.error(new Error("secret-token"));
+    if (protocol.name === "responses") {
+      const first = await pending;
+      const head = first.done ? "" : decoder.decode(first.value);
+      assertResponsesFailure(head + (await drain(f.reader)));
+      return;
+    }
     const next = await pending;
     assert.equal(next.done, false);
     assert.match(decoder.decode(next.value), /Upstream stream failed before completion\./);
@@ -105,6 +151,12 @@ for (const protocol of protocols) {
     await f.reader.read();
     const pending = f.reader.read();
     f.upstream.error(new Error("secret-token"));
+    if (protocol.name === "responses") {
+      const first = await pending;
+      const head = first.done ? "" : decoder.decode(first.value);
+      assertResponsesFailure(head + (await drain(f.reader)));
+      return;
+    }
     await assert.rejects(pending, /Upstream stream failed before completion\./);
   });
 
@@ -114,11 +166,17 @@ for (const protocol of protocols) {
     f.upstream.enqueue(encoder.encode(chunk));
     assert.equal(decoder.decode((await f.reader.read()).value), chunk);
     f.upstream.close();
-    const next = await f.reader.read();
-    assert.equal(next.done, true);
-    assert.equal(next.value, undefined);
-    await f.reader.closed;
-    assert.equal((await f.reader.read()).done, true);
+    if (protocol.name === "responses") {
+      // A Responses stream that ends without response.completed leaves the
+      // client waiting; F4 synthesizes the failure the upstream owed it.
+      assertResponsesFailure(await drain(f.reader));
+    } else {
+      const next = await f.reader.read();
+      assert.equal(next.done, true);
+      assert.equal(next.value, undefined);
+      await f.reader.closed;
+      assert.equal((await f.reader.read()).done, true);
+    }
     assert.equal(getEventListeners(f.client.signal, "abort").length, 0);
     assert.equal(getEventListeners(f.deadline.signal, "abort").length, 0);
     assert.equal(f.deadline.signal.aborted, false);
@@ -134,22 +192,28 @@ for (const protocol of protocols) {
     const raw = new Error("secret-token upstream-private-host");
     raw.stack = "PRIVATE_UPSTREAM_STACK";
     f.upstream.error(raw);
-    let failure: unknown;
-    await assert.rejects(pending, (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error.message, "Upstream stream failed before completion.");
-      assert.notEqual(error, raw);
-      assert.equal(error.cause, undefined);
-      assert.doesNotMatch(
-        String(error.stack),
-        /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/
-      );
-      failure = error;
-      return true;
-    });
-    // One terminal failure, not an appended frame or a second synthesized error.
-    await assert.rejects(f.reader.closed, (error: unknown) => error === failure);
-    await assert.rejects(f.reader.read(), (error: unknown) => error === failure);
+    if (protocol.name === "responses") {
+      const first = await pending;
+      const head = first.done ? "" : decoder.decode(first.value);
+      assertResponsesFailure(head + (await drain(f.reader)));
+    } else {
+      let failure: unknown;
+      await assert.rejects(pending, (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "Upstream stream failed before completion.");
+        assert.notEqual(error, raw);
+        assert.equal(error.cause, undefined);
+        assert.doesNotMatch(
+          String(error.stack),
+          /secret-token|upstream-private-host|PRIVATE_UPSTREAM_STACK/
+        );
+        failure = error;
+        return true;
+      });
+      // One terminal failure, not an appended frame or a second synthesized error.
+      await assert.rejects(f.reader.closed, (error: unknown) => error === failure);
+      await assert.rejects(f.reader.read(), (error: unknown) => error === failure);
+    }
     assert.equal(getEventListeners(f.client.signal, "abort").length, 0);
     assert.equal(getEventListeners(f.deadline.signal, "abort").length, 0);
     assert.equal(f.deadline.signal.aborted, false);
@@ -161,7 +225,12 @@ for (const protocol of protocols) {
     const text = decoder.decode((await f.reader.read()).value);
     assert.equal((text.match(/\ndata: |^data: /g) || []).length, 1);
     const data = JSON.parse(text.split("data: ")[1].trim());
-    assert.equal(data.error.message, "Upstream stream failed before completion.");
+    if (protocol.name === "responses") {
+      assert.equal(data.type, "response.failed");
+      assert.equal(data.response.error.code, "stream_disconnected");
+    } else {
+      assert.equal(data.error.message, "Upstream stream failed before completion.");
+    }
     assert.doesNotMatch(text, /secret-token/);
     assert.equal((await f.reader.read()).done, true);
   });

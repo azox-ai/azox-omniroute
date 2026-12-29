@@ -13,6 +13,10 @@ import {
 } from "./responsesKeepaliveFrame.ts";
 
 const HEARTBEAT_ENCODER = new TextEncoder();
+
+/** Unique per stream: a gateway in front may take the first chunk's id as the response id. */
+export const createOpenAIKeepaliveId = () => `chatcmpl-keepalive-${crypto.randomUUID()}`;
+
 // #14330 / #15202 / #17825: the keepalive must be a complete, spec-valid Responses event
 // (sequence_number, string response.id, created_at, model, ...) — see responsesKeepaliveFrame.ts.
 const OPENAI_RESPONSES_IN_PROGRESS_PAYLOAD = buildResponsesInProgressPayload();
@@ -79,7 +83,7 @@ export function shapeForClientFormat(
 
 function buildHeartbeatPayload(
   shape: HeartbeatShape,
-  opts: { chunkId?: string; chunkModel?: string; responsesPayload?: () => string } = {}
+  opts: { chunkId: string; chunkModel?: string; responsesPayload?: () => string }
 ): string {
   switch (shape) {
     case HEARTBEAT_SHAPES.ANTHROPIC_PING:
@@ -88,7 +92,7 @@ function buildHeartbeatPayload(
       return opts.responsesPayload?.() ?? OPENAI_RESPONSES_IN_PROGRESS_PAYLOAD;
     case HEARTBEAT_SHAPES.OPENAI_CHUNK: {
       const payload = {
-        id: opts.chunkId ?? "chatcmpl-keepalive",
+        id: opts.chunkId,
         object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000),
         model: opts.chunkModel ?? "keepalive",
@@ -164,7 +168,7 @@ function encodeHeartbeatFrame(
   shape: HeartbeatShape,
   opts: {
     transportOnly: boolean;
-    chunkId?: string;
+    chunkId: string;
     chunkModel?: string;
     responsesTracker: ResponsesInProgressTracker | null;
   }
@@ -218,7 +222,7 @@ export function createSseHeartbeatTransform({
   intervalMs = DEFAULT_SSE_HEARTBEAT_INTERVAL_MS,
   signal,
   shape = DEFAULT_SSE_HEARTBEAT_SHAPE,
-  chunkId,
+  chunkId = createOpenAIKeepaliveId(),
   chunkModel,
   maxUnconsumedHeartbeats,
 }: SseHeartbeatTransformOptions = {}): TransformStream<Uint8Array, Uint8Array> {

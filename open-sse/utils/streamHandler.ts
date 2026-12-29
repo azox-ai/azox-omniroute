@@ -1,4 +1,9 @@
-import { getEmptyTurnDiagnostics, hasTrustedEmptyTurn } from "./emptyTurnPolicy.ts";
+import {
+  getEmptyTurnDiagnostics,
+  hasCleanEmptyStreamTerminal,
+  hasTrustedEmptyTurn,
+} from "./emptyTurnPolicy.ts";
+import { isEmptyStreamSiblingRecoveryEnabled } from "../services/streamRecovery.ts";
 import { formatStreamStatus } from "./streamStatusColor.ts";
 import { createCompletionDrain } from "./streamCompletionDrain.ts";
 import { createClientTerminalWatcher } from "./streamTerminal.ts";
@@ -1074,7 +1079,9 @@ export function pipeWithDisconnect(
       streamController,
       {
         highWaterMark: opts.highWaterMark,
-        permitsEmptyTurn: () => hasTrustedEmptyTurn(providerResponse),
+        permitsEmptyTurn: () =>
+          hasTrustedEmptyTurn(providerResponse) ||
+          (isEmptyStreamSiblingRecoveryEnabled() && hasCleanEmptyStreamTerminal(providerResponse)),
         emptyTurnDiagnostics: () => getEmptyTurnDiagnostics(providerResponse),
       }
     );
@@ -1369,7 +1376,9 @@ export function pipeWithDisconnect(
     wrappedController,
     {
       highWaterMark: opts.highWaterMark,
-      permitsEmptyTurn: () => hasTrustedEmptyTurn(providerResponse),
+      permitsEmptyTurn: () =>
+        hasTrustedEmptyTurn(providerResponse) ||
+        (isEmptyStreamSiblingRecoveryEnabled() && hasCleanEmptyStreamTerminal(providerResponse)),
       emptyTurnDiagnostics: () => getEmptyTurnDiagnostics(providerResponse),
     }
   );

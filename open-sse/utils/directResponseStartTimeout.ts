@@ -15,7 +15,16 @@ const DIRECT_RESPONSE_START_TIMEOUT_CODE = "DIRECT_RESPONSE_START_TIMEOUT";
 // the pooled attempt (a possibly-dead keep-alive socket, #10214), the retry is
 // a brand-new socket with nothing to detect, so it defers to the caller's own
 // (larger) deadline signal when one is present — see resolveDirectRetryTimeoutMs.
-const DEFAULT_DIRECT_RETRY_CEILING_MS = 600_000;
+//
+// The ceiling is bounded by the longest TTFB a healthy upstream is legitimately
+// allowed to take — the reasoning readiness budget below (180s). It used to be
+// a flat 600s, which let a single request whose upstream produced ZERO bytes
+// occupy a fresh socket for ten minutes before the gateway gave up (observed:
+// `[ProxyFetch] Direct response-start timeout (30000ms) … retrying on fresh
+// no-keep-alive dispatcher` + `[STREAM] … 609208ms | disconnect: cancelled`).
+// Operators who really need longer can raise it with
+// OMNIROUTE_DIRECT_RESPONSE_RETRY_TIMEOUT_MS.
+const DEFAULT_DIRECT_RETRY_CEILING_MS = 180_000;
 
 // Reasoning models (GLM-5.2/5.3 reasoning.effort=high/max, codex-gpt-5.x-high,
 // third-party Claude-format replicas) warm up with a ~78s+ TTFB before emitting
@@ -198,7 +207,7 @@ export function directHeadersTimeoutResolver(
  * layer before proxyFetch ever sees the request). In that case the caller's
  * own signal is the REAL deadline and always fires first in the intended
  * path, so the retry gets a generous backstop ceiling
- * (OMNIROUTE_DIRECT_RESPONSE_RETRY_TIMEOUT_MS, default 600s) instead of
+ * (OMNIROUTE_DIRECT_RESPONSE_RETRY_TIMEOUT_MS, default 180s) instead of
  * reusing the short flat pooled-attempt floor.
  *
  * When there is no caller-supplied deadline at all, there is no larger budget

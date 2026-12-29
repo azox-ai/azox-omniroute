@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACCOUNT_FALLBACK_STRATEGY_VALUES } from "../../src/shared/constants/routingStrategies.ts";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 
 const TEST_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omniroute-new-pin-strategy-"));
 process.env.DATA_DIR = TEST_DATA_DIR;
@@ -137,7 +138,8 @@ function pinOf(sessionKey: string) {
   return affinityDb.getSessionAccountAffinity(sessionKey, "codex", TTL)?.connectionId;
 }
 
-test.beforeEach(async () => {
+test.beforeEach(async (t) => {
+  allowSessionAffinity(t);
   factory._setSessionAffinityRedisForTests(null);
   delete process.env.OMNIROUTE_SESSION_AFFINITY_STORE;
   oauthOccupancy._clearOAuthSessionOccupancyForTest();

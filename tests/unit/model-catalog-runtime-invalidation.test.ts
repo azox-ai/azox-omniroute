@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { allowSessionAffinity } from "../_setup/allowSessionAffinity.ts";
 
 const TEST_DATA_DIR = fs.mkdtempSync(
   path.join(os.tmpdir(), "omniroute-model-catalog-runtime-invalidation-")
@@ -80,7 +81,8 @@ test.after(async () => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-test("session-affinity bookkeeping preserves the published model catalog", async () => {
+test("session-affinity bookkeeping preserves the published model catalog", async (t) => {
+  allowSessionAffinity(t);
   await settingsDb.updateSettings({ sessionAffinityTtlMs: 60_000 });
   const connection = await seedOpenAiConnection();
   const firstResponse = await v1ModelsCatalog.getUnifiedModelsResponse(catalogRequest());
