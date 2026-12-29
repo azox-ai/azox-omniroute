@@ -381,3 +381,16 @@ its own regression test.
 Env/docs updated in the same change: `.env.example` and
 `docs/reference/ENVIRONMENT.md` document `OMNIROUTE_ALLOW_SESSION_AFFINITY` and the
 new 180 s retry default.
+
+## Keepalive id per stream
+
+Slow OpenAI chat streams start with a keepalive chunk, and its id was always
+`chatcmpl-keepalive`. A gateway in front takes the first chunk's id as the response id.
+LiteLLM also uses it as the primary key of its request log and skips duplicates, so slow
+requests after the first one were missing from that log, with their tokens.
+
+- `createOpenAIKeepaliveFrame` (`open-sse/utils/earlyStreamKeepalive.ts`) builds one frame per
+  request for `/v1/chat/completions`; the heartbeat in `open-sse/utils/sseHeartbeat.ts` picks one
+  id per stream.
+- Test: `tests/unit/chat-keepalive-unique-id.test.ts`.
+- Drop this change when upstream stops sharing one id between streams.
