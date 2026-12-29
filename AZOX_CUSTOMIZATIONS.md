@@ -195,6 +195,8 @@ connection list. It is guarded by `PORTAL_SYNC_TOKEN` like the connection sync.
 - Status 499 (the client hung up) counts neither as finished nor as failed.
 - Connection columns are read by name, without decrypting anything. A connection
   name containing `@` is returned as `null`. No e-mail, key or credential leaves.
+- `cacheWrite` is `null` when a finished request in the bucket did not report cache
+  writes (GreenNode never does), so a part never passes for the total.
 - The response has the same shape as in `azox-9router`; change both together.
 
 Regression test: `tests/unit/portal-traffic-route.test.ts`.
