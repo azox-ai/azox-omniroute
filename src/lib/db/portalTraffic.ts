@@ -28,6 +28,8 @@ export interface PortalTrafficBucket {
   cached: number;
   /** Null when a finished request did not report it: a part must not pass for the total. */
   cacheWrite: number | null;
+  /** What providers reported, null when none did. Zero is also stored for "not reported". */
+  reasoning: number | null;
   durationMs: number;
 }
 
@@ -53,6 +55,7 @@ const BUCKETS_SQL = `
     COALESCE(SUM(tokens_cache_read), 0) AS cached,
     CASE WHEN SUM(success = 1 AND tokens_cache_creation IS NULL) = 0
       THEN COALESCE(SUM(tokens_cache_creation), 0) END AS cacheWrite,
+    NULLIF(SUM(tokens_reasoning), 0) AS reasoning,
     COALESCE(SUM(CASE WHEN success = 1 THEN latency_ms END), 0) AS durationMs
   FROM usage_history
   WHERE timestamp >= ? AND timestamp < ? AND (success = 1 OR status IS NOT '499')

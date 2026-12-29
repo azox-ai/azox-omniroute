@@ -124,8 +124,24 @@ test("requests are summed per minute, connection and model", async () => {
       tokensOut: 20,
       cached: 80,
       cacheWrite: 14,
+      reasoning: null,
       durationMs: 1200,
     }
+  );
+});
+
+test("reasoning is what was reported, and null when nothing was", async () => {
+  addUsage(0, { tokens_reasoning: 6 });
+  addUsage(1, { tokens_reasoning: 0 });
+  addUsage(60, { tokens_reasoning: 0 });
+
+  const { buckets } = await read();
+  assert.deepEqual(
+    buckets.map(({ t, reasoning }) => ({ t, reasoning })).sort((a, b) => Number(a.t) - Number(b.t)),
+    [
+      { t: FROM, reasoning: 6 },
+      { t: FROM + 60, reasoning: null },
+    ]
   );
 });
 
