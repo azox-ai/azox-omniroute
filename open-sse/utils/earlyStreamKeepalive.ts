@@ -39,6 +39,7 @@ import {
   buildSyntheticResponsesFailedEvent,
   buildSyntheticResponsesFailureId,
 } from "./responsesSequence.ts";
+import { createOpenAIKeepaliveId } from "./sseHeartbeat.ts";
 import { withUpstreamErrorDetail } from "./upstreamErrorDetail.ts";
 import { mergeAbortSignalsUnpinned } from "../executors/base/mergeAbortSignals.ts";
 
@@ -53,9 +54,14 @@ const KEEPALIVE_FRAME = ENCODER.encode(": keepalive\n\n");
 // reject legal SSE comments before their first provider chunk arrives.
 // An empty delta before the assistant role creates an untyped LangChain message
 // and drops later tool calls (#18410). No choices also avoids claiming its ID.
-export const OPENAI_KEEPALIVE_FRAME = ENCODER.encode(
-  'data: {"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[]}\n\n'
-);
+const openAIKeepaliveFrame = (id: string) =>
+  ENCODER.encode(
+    `data: {"id":"${id}","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[]}\n\n`
+  );
+export const OPENAI_KEEPALIVE_FRAME = openAIKeepaliveFrame("chatcmpl-keepalive");
+// Routes use one frame per request. A gateway in front takes the first chunk's id as the
+// response id; LiteLLM keys its request log on it and drops every repeat of a shared id.
+export const createOpenAIKeepaliveFrame = () => openAIKeepaliveFrame(createOpenAIKeepaliveId());
 // The first slow-path frame must be a valid OpenAI chunk without creating
 // visible reasoning that clients persist into the conversation.
 export const OPENAI_STARTUP_FRAME = OPENAI_KEEPALIVE_FRAME;

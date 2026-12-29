@@ -108,7 +108,7 @@ test("midstream keepalives before and between tool fragments add no application 
   await writer.close();
   t.mock.timers.tick(10);
   const payloads = parseFrames(encoder.encode(await output));
-  const keepalives = payloads.filter((payload) => payload.id === "chatcmpl-keepalive");
+  const keepalives = payloads.filter((payload) => payload.id.startsWith("chatcmpl-keepalive-"));
   assert.equal(keepalives.length, 3);
   for (const keepalive of keepalives) assert.deepEqual(keepalive.choices, []);
   assert.deepEqual(

@@ -14,9 +14,8 @@ import { initTranslators } from "@omniroute/open-sse/translator/index.ts";
 import { createInjectionGuard } from "@/middleware/promptInjectionGuard";
 import { acceptHeaderForcesStream } from "@omniroute/open-sse/utils/aiSdkCompat.ts";
 import {
+  createOpenAIKeepaliveFrame,
   OPENAI_CHAT_ERROR_FRAME,
-  OPENAI_KEEPALIVE_FRAME,
-  OPENAI_STARTUP_FRAME,
 } from "@omniroute/open-sse/utils/earlyStreamKeepalive";
 import { createStreamDeadlineSignal } from "@omniroute/open-sse/utils/streamDeadlineSignal";
 import { resolveKeepaliveThreshold } from "@omniroute/open-sse/utils/keepaliveThreshold";
@@ -434,8 +433,8 @@ export async function POST(request) {
         : await withRequiredApiKeyKeepalive(dispatch, {
             signal: routeDeadlineSignal,
             thresholdMs: resolveKeepaliveThreshold(parsedBody?.model),
-            keepaliveFrame: OPENAI_KEEPALIVE_FRAME,
-            startupFrame: OPENAI_STARTUP_FRAME,
+            // Also the startup frame, so both carry the same id.
+            keepaliveFrame: createOpenAIKeepaliveFrame(),
             errorFrame: OPENAI_CHAT_ERROR_FRAME,
             correlationId: reqId,
             extraHeaders: { "X-Correlation-Id": reqId },
