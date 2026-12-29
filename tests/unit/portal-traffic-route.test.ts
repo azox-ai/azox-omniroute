@@ -60,6 +60,7 @@ function addUsage(second: number, row: Row = {}) {
     tokens_input: 100,
     tokens_output: 10,
     tokens_cache_read: 40,
+    tokens_cache_creation: 7,
     status: "200",
     success: 1,
     latency_ms: 500,
@@ -122,8 +123,43 @@ test("requests are summed per minute, connection and model", async () => {
       tokensIn: 200,
       tokensOut: 20,
       cached: 80,
+      cacheWrite: 14,
+      reasoning: null,
       durationMs: 1200,
     }
+  );
+});
+
+test("reasoning is what was reported, and null when nothing was", async () => {
+  addUsage(0, { tokens_reasoning: 6 });
+  addUsage(1, { tokens_reasoning: 0 });
+  addUsage(60, { tokens_reasoning: 0 });
+
+  const { buckets } = await read();
+  assert.deepEqual(
+    buckets.map(({ t, reasoning }) => ({ t, reasoning })).sort((a, b) => Number(a.t) - Number(b.t)),
+    [
+      { t: FROM, reasoning: 6 },
+      { t: FROM + 60, reasoning: null },
+    ]
+  );
+});
+
+test("cache writes are null when a finished request did not report them", async () => {
+  addUsage(0);
+  addUsage(1, { tokens_cache_creation: null });
+  addUsage(60, { tokens_cache_creation: 0 });
+  addUsage(61, { success: 0, status: "429", tokens_cache_creation: null });
+
+  const { buckets } = await read();
+  assert.deepEqual(
+    buckets
+      .map(({ t, cacheWrite }) => ({ t, cacheWrite }))
+      .sort((a, b) => Number(a.t) - Number(b.t)),
+    [
+      { t: FROM, cacheWrite: null },
+      { t: FROM + 60, cacheWrite: 0 },
+    ]
   );
 });
 
