@@ -183,6 +183,22 @@ whole-body fallback, not to chat bodies with recognized prompt fields.
 Before rollout, rehearse the upstream database migrations and restore a pre-upgrade
 backup with the prior image. Do not assume an older image can open the upgraded DB.
 
+## Portal traffic endpoint (not released yet)
+
+`GET /api/internal/portal/traffic?from=&to=&step=` gives LLM Portal the requests,
+failures and tokens per connection and model from `usage_history`, plus the
+connection list. It is guarded by `PORTAL_SYNC_TOKEN` like the connection sync.
+
+- Files: `src/lib/db/portalTraffic.ts`,
+  `src/app/api/internal/portal/traffic/route.ts`. No schema change.
+- `from` and `to` are Unix seconds, `step` is 60 or 3600, one call covers at most a day.
+- Status 499 (the client hung up) counts neither as finished nor as failed.
+- Connection columns are read by name, without decrypting anything. A connection
+  name containing `@` is returned as `null`. No e-mail, key or credential leaves.
+- The response has the same shape as in `azox-9router`; change both together.
+
+Regression test: `tests/unit/portal-traffic-route.test.ts`.
+
 ## v3.8.55-azox.4 — Codex SSE with an empty content-type (2026-12-14)
 
 On 2026-12-14 around 11:00 UTC, route `omnirouter-code--high` (one target,
